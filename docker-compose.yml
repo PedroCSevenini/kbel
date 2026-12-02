@@ -1,0 +1,42 @@
+# Copyright 2026 LApIC
+# SPDX-License-Identifier: Apache-2.0
+#
+# KBEL HTTP API: `docker compose up --build`, then open http://localhost:8000/docs
+#
+# Settings and keys go in a .env file next to this one (see .env.example).
+
+name: kbel
+
+services:
+  api:
+    build:
+      context: .
+      args:
+        KBEL_EXTRAS: ${KBEL_EXTRAS:-api,llm}
+        INSTALL_JAVA: ${INSTALL_JAVA:-false}
+        PIP_EXTRA_INDEX_URL: ${PIP_EXTRA_INDEX_URL:-}
+    image: kbel-api:latest
+    ports:
+      - "${KBEL_API_HOST_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # The container always listens on 8000; change KBEL_API_HOST_PORT instead.
+      KBEL_API_HOST: 0.0.0.0
+      KBEL_API_PORT: "8000"
+    volumes:
+      - kbel-data:/data      # downloaded models survive rebuilds
+    restart: unless-stopped
+    # Local models (mrebel, sim, fastcoref) can use an NVIDIA GPU; this needs
+    # the NVIDIA Container Toolkit and a CUDA build of PyTorch:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+volumes:
+  kbel-data:

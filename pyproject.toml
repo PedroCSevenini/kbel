@@ -63,8 +63,14 @@ pdf = [
     "pypdf"
 ]
 
+api = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]
+
 dev = [
     "black",
+    "httpx",
     "isort",
     "pytest",
     "pytest-cov",
@@ -84,6 +90,9 @@ mrebel = [
     "torch>=2",
     "transformers>=4.40",
 ]
+
+[project.scripts]
+kbel-api = "kbel.api.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/lapic-ufjf/kbel"

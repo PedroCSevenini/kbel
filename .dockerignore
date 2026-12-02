@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+venv
+.env
+**/__pycache__
+**/*.pyc
+*.egg-info
+.pytest_cache
+.ruff_cache
+tests
+examples
+scripts
+evaluation
+dataset
+stanford-corenlp-*

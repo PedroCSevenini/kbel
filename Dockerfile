@@ -17,7 +17,8 @@
 # Downloaded models (Hugging Face, spaCy, CoreNLP) are kept in /data, the home
 # of the user that runs the server: mount a volume there to keep them.
 
-FROM python:3.12-slim
+# Python 3.13: kbel.search.wikidata_vdb uses TypeVar(default=...) (PEP 696).
+FROM python:3.13-slim
 
 ARG KBEL_EXTRAS=api,llm
 ARG INSTALL_JAVA=false

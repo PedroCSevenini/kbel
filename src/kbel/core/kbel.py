@@ -27,6 +27,7 @@ from kif_lib import (
 )
 from kif_lib.search import Search
 
+from kbel.constructors import Constructor
 from kbel.core.candidate import Candidate
 from kbel.core.mention import EntityType, Mention
 from kbel.core.results import LinkResult
@@ -88,19 +89,46 @@ class _PrioritySlots:
         self._free += 1
 
 
+async def _aiter(items: Iterable[T]) -> AsyncIterator[T]:
+    for item in items:
+        yield item
+
+
+_loop_lock = threading.Lock()
+_shared: dict[str, Any] = {}
+
+
+def _shared_loop() -> asyncio.AbstractEventLoop:
+    """The event loop, in a daemon thread, that runs every blocking iterator.
+
+    One loop for the whole process, not one per call: async clients (an
+    LLM's HTTP client, for instance) are bound to the loop that first used
+    them and fail on a loop that was closed.
+    """
+    with _loop_lock:
+        loop = _shared.get('loop')
+        if loop is None or loop.is_closed():
+            loop = asyncio.new_event_loop()
+            threading.Thread(target=loop.run_forever, name='kbel-loop', daemon=True).start()
+            _shared['loop'] = loop
+        return loop
+
+
 def _iterate_sync(agen: AsyncIterator[T]) -> Iterator[T]:
     """Consumes an async iterator lazily from synchronous code.
 
-    The iterator runs on its own event loop in a helper thread (so this
-    also works inside Jupyter); closing the returned iterator early cancels
-    the async one.
+    The iterator runs on a shared event loop in a helper thread (so this
+    also works inside Jupyter, and clients bound to a loop can be reused
+    between calls); closing the returned iterator early cancels the async
+    one.
     """
     items: queue.Queue = queue.Queue()
     done = object()
-    started = threading.Event()
+    loop = _shared_loop()
     state: dict[str, Any] = {}
 
     async def pump() -> None:
+        state['task'] = asyncio.current_task()
         try:
             async for item in agen:
                 items.put((True, item))
@@ -112,20 +140,7 @@ def _iterate_sync(agen: AsyncIterator[T]) -> Iterator[T]:
             await agen.aclose()
             items.put((True, done))
 
-    def run() -> None:
-        loop = asyncio.new_event_loop()
-        state['loop'], state['task'] = loop, loop.create_task(pump())
-        started.set()
-        try:
-            loop.run_until_complete(state['task'])
-        finally:
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.run_until_complete(loop.shutdown_default_executor())
-            loop.close()
-
-    worker = threading.Thread(target=run, daemon=True)
-    worker.start()
-    started.wait()
+    future = asyncio.run_coroutine_threadsafe(pump(), loop)
     try:
         while True:
             ok, item = items.get()
@@ -135,10 +150,14 @@ def _iterate_sync(agen: AsyncIterator[T]) -> Iterator[T]:
                 return
             yield item
     finally:
-        if worker.is_alive():
-            with contextlib.suppress(RuntimeError):
-                state['loop'].call_soon_threadsafe(state['task'].cancel)
-        worker.join()
+        if not future.done():
+            task = state.get('task')
+            if task is not None:
+                loop.call_soon_threadsafe(task.cancel)
+            else:
+                future.cancel()
+        with contextlib.suppress(BaseException):
+            future.result()
 
 
 TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504}
@@ -197,6 +216,10 @@ class _Linked:
 class KBEL:
     """Links text to knowledge-base entities.
 
+    Pass a `Constructor` (by name, as in ``KBEL('my-solution')``, or the
+    `constructor` argument) to use an end-to-end solution for `construct`
+    instead of the pipeline; no knowledge base is needed then.
+
     Searches always run in worker threads: KIF's async HTTP client is bound
     to the event loop that first used it. Extraction and disambiguation use
     the plugins' async hooks.
@@ -205,6 +228,7 @@ class KBEL:
     _knowledge_base: Search
     _extractor: TripleExtractor | None = None
     _coreference: CoreferenceResolver | None = None
+    _constructor: Constructor | None = None
     _disambiguator: Disambiguator | None = None
     _search_limit = 10
     search_retries = 6
@@ -212,16 +236,25 @@ class KBEL:
 
     def __init__(
         self,
-        knowledge_base: Search | str,
+        knowledge_base: Search | Constructor | str | None = None,
         disambiguator: Disambiguator | str | None = None,
         extractor: TripleExtractor | str | None = None,
         search_limit: int = 10,
         coreference: CoreferenceResolver | str | None = None,
+        constructor: Constructor | str | None = None,
         **kwargs: Any,
     ):
-        assert knowledge_base, 'Knowledge base can not be undefined.'
+        if isinstance(knowledge_base, Constructor) or (
+                isinstance(knowledge_base, str) and constructor is None
+                and Constructor.is_known(knowledge_base)
+                and knowledge_base not in Search.registry):
+            constructor, knowledge_base = knowledge_base, None
+        assert knowledge_base or constructor, 'Knowledge base can not be undefined.'
         self.search_limit = search_limit
-        self.knowledge_base = knowledge_base
+        if knowledge_base:
+            self.knowledge_base = knowledge_base
+        if constructor is not None:
+            self.constructor = constructor
         if disambiguator is not None:
             self.disambiguator = disambiguator
         if extractor is not None:
@@ -241,6 +274,8 @@ class KBEL:
 
     @property
     def knowledge_base(self) -> Search:
+        if not hasattr(self, '_knowledge_base'):
+            raise RuntimeError('No knowledge base has been configured.')
         return self._knowledge_base
 
     @knowledge_base.setter
@@ -263,6 +298,16 @@ class KBEL:
     @extractor.setter
     def extractor(self, value: TripleExtractor | str | None) -> None:
         self._extractor = TripleExtractor(value) if isinstance(value, str) else value
+
+    @property
+    def constructor(self) -> Constructor | None:
+        return self._constructor
+
+    @constructor.setter
+    def constructor(self, value: Constructor | str | None) -> None:
+        self._constructor = Constructor(value) if isinstance(value, str) else value
+        if self._constructor is not None:
+            self._constructor.bind(self)
 
     @property
     def coreference(self) -> CoreferenceResolver | None:
@@ -335,15 +380,16 @@ class KBEL:
         prompt: Any = None,
         graph: bool | None = None,
         graph_path: str | Path | None = None,
+        unit: str | None = None,
     ) -> AsyncIterator[Triple]:
-        """Extracts the triples of a text, sentence by sentence (async iterator).
+        """Extracts the triples of a text, unit by unit (async iterator).
 
         Pipeline: the coreferences are resolved (if a resolver is
-        configured), the text is split into paragraphs and sentences, and
-        the sentences go to the extractor in groups of its `batch_size`,
-        concurrently (at most `max_concurrency` calls at a time). Triples
-        are yielded in text order as soon as their sentences are processed;
-        stopping early cancels the rest.
+        configured), the text is split into the extractor's units (sentences
+        or paragraphs), and the units go to the extractor in groups of its
+        `batch_size`, concurrently (at most `max_concurrency` calls at a
+        time). Triples are yielded in text order as soon as their unit is
+        processed; stopping early cancels the rest.
 
         Args:
             text: Input text. Paragraphs are separated by blank lines.
@@ -354,6 +400,11 @@ class KBEL:
             graph: Render a graph of all the triples when the iteration
                 ends (default: the extractor's setting).
             graph_path: Where to save the graph image.
+            unit: What the extractor gets at a time: ``'sentence'`` or
+                ``'paragraph'``. Defaults to the extractor's own `unit`
+                (sentences for models that work on single sentences,
+                paragraphs for LLMs, which then need fewer calls and
+                tokens and see more context).
 
         Raises:
             RuntimeError: If no extractor is configured (raised by the call
@@ -361,7 +412,8 @@ class KBEL:
         """
         self._require(extractor=True)
         self._check_concurrency(max_concurrency)
-        return self._aextract(text, max_concurrency, prompt, graph, graph_path)
+        self._check_unit(unit)
+        return self._aextract(text, max_concurrency, prompt, graph, graph_path, unit)
 
     def extract(
         self,
@@ -371,8 +423,9 @@ class KBEL:
         prompt: Any = None,
         graph: bool | None = None,
         graph_path: str | Path | None = None,
+        unit: str | None = None,
     ) -> Iterator[Triple]:
-        """Extracts the triples of a text, sentence by sentence (iterator).
+        """Extracts the triples of a text, unit by unit (iterator).
 
         Blocking counterpart of `aextract`: triples are produced lazily, in
         text order, while the remaining sentences are processed in the
@@ -381,7 +434,7 @@ class KBEL:
         """
         return _iterate_sync(self.aextract(
             text, language=language, max_concurrency=max_concurrency, prompt=prompt,
-            graph=graph, graph_path=graph_path))
+            graph=graph, graph_path=graph_path, unit=unit))
 
     def aextract_and_link(
         self,
@@ -391,6 +444,7 @@ class KBEL:
         limit: int = 10,
         max_concurrency: int = 8,
         prompt: Any = None,
+        unit: str | None = None,
     ) -> AsyncIterator[tuple[Triple, tuple[list[LinkResult], list[LinkResult], list[LinkResult]]]]:
         """Extracts and links the triples of a text, as they are ready (async iterator).
 
@@ -403,12 +457,14 @@ class KBEL:
         ...) there is one link whose `entity` is the parsed value
         (`LinkResult.is_literal`); an object that says that the value is
         unknown or does not exist has no links. A part that cannot be
-        linked has an empty list.
+        linked has an empty list. `unit` is as in `aextract`.
         """
         self._require(extractor=True, disambiguator=True)
         self._check_concurrency(max_concurrency)
+        self._check_unit(unit)
         return self._amap_links(self._astream(
-            text, language, self._limit(search_limit), max_concurrency, max(1, limit), prompt))
+            text, language, self._limit(search_limit), max_concurrency, max(1, limit), prompt,
+            unit=unit))
 
     def extract_and_link(
         self,
@@ -418,6 +474,7 @@ class KBEL:
         limit: int = 10,
         max_concurrency: int = 8,
         prompt: Any = None,
+        unit: str | None = None,
     ) -> Iterator[tuple[Triple, tuple[list[LinkResult], list[LinkResult], list[LinkResult]]]]:
         """Extracts and links the triples of a text, as they are ready (iterator).
 
@@ -425,7 +482,7 @@ class KBEL:
         """
         return _iterate_sync(self.aextract_and_link(
             text, language=language, search_limit=search_limit, limit=limit,
-            max_concurrency=max_concurrency, prompt=prompt))
+            max_concurrency=max_concurrency, prompt=prompt, unit=unit))
 
     def aconstruct(
         self,
@@ -433,20 +490,26 @@ class KBEL:
         language: str | None = None,
         search_limit: int | None = None,
         max_concurrency: int = 8,
+        unit: str | None = None,
     ) -> AsyncIterator[Statement]:
         """Builds KIF statements from a text (async iterator).
+
+        With a `constructor` (a complete solution that replaces the stages
+        below) the statements are the ones it produces; `search_limit` and
+        `max_concurrency` are then not used.
 
         Pipeline:
             1. the coreferences of the text are resolved, if a coreference
                resolver is configured;
-            2. the text is split into paragraphs, and each paragraph into
-               sentences;
-            3. triples are extracted from every sentence; sentences go to the
-               extractor in groups of its `batch_size`;
+            2. the text is split into paragraphs and, for extractors whose
+               `unit` is ``'sentence'``, each paragraph into sentences;
+            3. triples are extracted from every unit (sentence or
+               paragraph, see `unit`); units go to the extractor in groups
+               of its `batch_size`;
             4. each triple becomes three mentions — subject and object as
-               items, predicate as a property — whose `text` is the sentence
+               items, predicate as a property — whose `text` is the unit
                and whose `context` is the paragraph (omitted when the
-               paragraph is the sentence itself);
+               paragraph is the unit itself);
             5. the subject and the predicate are linked (search +
                disambiguation; searches are shared between mentions with the
                same term and identical mentions are linked only once);
@@ -464,9 +527,11 @@ class KBEL:
                `Statement(subject, NoValueSnak(property))`.
 
         All the work runs concurrently (at most `max_concurrency` calls at a
-        time), earlier sentences first. Statements are yielded in text
-        order, each as soon as its triple is resolved; stopping the
-        iteration early cancels the pending work.
+        time), earlier units first, and nothing waits for the whole text: the
+        triples of a unit are linked while the next units are still being
+        extracted. Statements are yielded in text order, each as soon as
+        its triple is resolved; stopping the iteration early cancels the
+        pending work.
 
         Args:
             text: Input text. Paragraphs are separated by blank lines.
@@ -475,6 +540,11 @@ class KBEL:
                 the instance's `search_limit`.
             max_concurrency: Maximum number of extraction, search and
                 disambiguation calls running at the same time.
+            unit: What the extractor gets at a time: ``'sentence'`` or
+                ``'paragraph'``. Defaults to the extractor's own `unit`
+                (sentences for models that work on single sentences,
+                paragraphs for LLMs, which then need fewer calls and
+                tokens and see more context).
 
         Yields:
             Statement: One per distinct statement. Triples with a part that
@@ -484,9 +554,13 @@ class KBEL:
             RuntimeError: If no extractor or no disambiguator is configured
                 (raised by the call itself, before iterating).
         """
+        if self._constructor is not None:
+            return self._constructor.aconstruct(text, language)
         self._require(extractor=True, disambiguator=True)
         self._check_concurrency(max_concurrency)
-        return self._aconstruct(text, language, self._limit(search_limit), max_concurrency)
+        self._check_unit(unit)
+        return self._aconstruct(
+            text, language, self._limit(search_limit), max_concurrency, unit=unit)
 
     def construct(
         self,
@@ -494,6 +568,7 @@ class KBEL:
         language: str | None = None,
         search_limit: int | None = None,
         max_concurrency: int = 8,
+        unit: str | None = None,
     ) -> Iterator[Statement]:
         """Builds KIF statements from a text (iterator).
 
@@ -501,9 +576,57 @@ class KBEL:
         in text order, while the remaining work proceeds in the background.
         Also usable inside Jupyter. Wrap it in `list(...)` to get them all.
         """
+        if self._constructor is not None:
+            return self._constructor.construct(text, language)
         return _iterate_sync(self.aconstruct(
             text, language=language, search_limit=search_limit,
-            max_concurrency=max_concurrency))
+            max_concurrency=max_concurrency, unit=unit))
+
+    def aconstruct_with(
+        self,
+        text: str,
+        extract: Any,
+        language: str | None = None,
+        search_limit: int | None = None,
+        max_concurrency: int = 8,
+        unit: str = 'paragraph',
+    ) -> AsyncIterator[Statement]:
+        """`aconstruct` with your own extraction (async iterator).
+
+        For solutions that extract triples themselves but leave the
+        alignment with the knowledge base to KBEL: the text is split into
+        paragraphs (or sentences, with ``unit='sentence'``), `extract` gets
+        each unit and returns its triples, and the instance's search and
+        disambiguator link them into statements exactly as `construct`
+        does (datatypes, literals, some-value and no-value snaks).
+
+        Args:
+            text: Input text.
+            extract: ``extract(texts) -> list[list[Triple]]``, one list of
+                triples per text of the group; a plain function (run in a
+                worker thread) or a coroutine function. Called with one
+                text at a time.
+            unit: ``'paragraph'`` or ``'sentence'``.
+        """
+        self._require(disambiguator=True)
+        self._check_concurrency(max_concurrency)
+        self._check_unit(unit)
+        return self._aconstruct(text, language, self._limit(search_limit), max_concurrency,
+                                extract=extract, unit=unit)
+
+    def construct_with(
+        self,
+        text: str,
+        extract: Any,
+        language: str | None = None,
+        search_limit: int | None = None,
+        max_concurrency: int = 8,
+        unit: str = 'paragraph',
+    ) -> Iterator[Statement]:
+        """`construct` with your own extraction (iterator); see `aconstruct_with`."""
+        return _iterate_sync(self.aconstruct_with(
+            text, extract, language=language, search_limit=search_limit,
+            max_concurrency=max_concurrency, unit=unit))
 
     def alink_many(
         self,
@@ -542,6 +665,43 @@ class KBEL:
             raise ValueError('max_concurrency must be a positive integer.')
 
     @staticmethod
+    def _check_unit(unit: str | None) -> None:
+        if unit not in (None, 'paragraph', 'sentence'):
+            raise ValueError("unit must be 'paragraph' or 'sentence'.")
+
+    @staticmethod
+    def units_of(
+        text: str, unit: str = 'sentence', max_words: int | None = None,
+    ) -> list[tuple[str, str | None]]:
+        """(unit, context) pairs of `text`, as used by `construct`.
+
+        With ``unit='sentence'`` the units are sentences and the context is
+        their paragraph (None when it has a single sentence). With
+        ``'paragraph'`` they are paragraphs, without context; a paragraph
+        longer than `max_words` is cut, between sentences, into pieces of
+        at most that many words (a single longer sentence stays whole).
+        """
+        if unit == 'sentence':
+            return KBEL.sentences_with_context(text)
+        units: list[tuple[str, str | None]] = []
+        for paragraph in split_paragraphs(text):
+            if max_words is None or len(paragraph.split()) <= max_words:
+                units.append((paragraph, None))
+                continue
+            piece: list[str] = []
+            words = 0
+            for sentence in split_sentences(paragraph):
+                size = len(sentence.split())
+                if piece and words + size > max_words:
+                    units.append((' '.join(piece), None))
+                    piece, words = [], 0
+                piece.append(sentence)
+                words += size
+            if piece:
+                units.append((' '.join(piece), None))
+        return units
+
+    @staticmethod
     def sentences_with_context(text: str) -> list[tuple[str, str | None]]:
         """(sentence, paragraph) pairs of `text`, as used by `construct`.
 
@@ -561,8 +721,9 @@ class KBEL:
         prompt: Any,
         graph: bool | None,
         graph_path: str | Path | None,
+        unit: str | None = None,
     ) -> AsyncIterator[Triple]:
-        stream = self._astream(text, None, None, max_concurrency, None, prompt)
+        stream = self._astream(text, None, None, max_concurrency, None, prompt, unit=unit)
         triples: list[Triple] = []
         async with contextlib.aclosing(stream):
             async for linked in stream:
@@ -585,8 +746,18 @@ class KBEL:
         max_concurrency: int,
         limit: int | None,
         prompt: Any = None,
+        extract: Any = None,
+        unit: str | None = None,
     ) -> AsyncIterator['_Linked']:
         """Extracts (and, if `limit` is given, links) the triples of a text.
+
+        `extract(texts) -> list of triples per text` (sync or async)
+        replaces the extractor; `unit` is what is extracted at a time:
+        ``'sentence'`` or ``'paragraph'`` (default: the extractor's).
+
+        Every stage is pipelined: the triples of a text unit are scheduled
+        for linking as soon as the extractor produces them, while later
+        units are still being extracted.
 
         Yields a `_Linked` per triple, in text order; without `limit`
         nothing is linked.
@@ -665,32 +836,59 @@ class KBEL:
                 object_task.cancel()
             return _Linked(triple, subject_links, predicate_result, object_links, snak)
 
-        async def process(first: int, batch: list[tuple[str, str | None]]) -> list[
-                tuple[Triple, asyncio.Future | None]]:
-            async with slots(first):
-                extracted = await self._extractor.aextract_batch(
-                    [s for s, _ in batch], prompt)
-            scheduled = []
-            for rank, (sentence, context), triples in zip(
-                    itertools.count(first), batch, extracted):
-                if limit is None:
-                    scheduled.extend((t, None) for t in triples)
-                    continue
-                mentions = TripleExtractor.build_mentions(
-                    triples, sentence, context=context, language=language)
-                scheduled.extend(
-                    (t, asyncio.ensure_future(resolve(t, ms, rank)))
-                    for t, ms in zip(triples, mentions))
-            return scheduled
+        done = object()
 
-        units = self.sentences_with_context(text)
-        size = max(1, self._extractor.batch_size)
-        tasks = [asyncio.ensure_future(process(i, units[i:i + size]))
+        async def process(first: int, batch: list[tuple[str, str | None]],
+                          out: asyncio.Queue) -> None:
+            try:
+                async with slots(first):
+                    texts = [s for s, _ in batch]
+                    if extract is None:
+                        stream = self._extractor.aextract_batch(texts, prompt)
+                    elif asyncio.iscoroutinefunction(extract):
+                        stream = _aiter(await extract(texts))
+                    else:
+                        stream = _aiter(await asyncio.to_thread(extract, texts))
+                    async with contextlib.aclosing(stream):
+                        rank = first
+                        async for triples in stream:
+                            sentence, context = batch[rank - first]
+                            if limit is None:
+                                for t in triples:
+                                    out.put_nowait((t, None))
+                            else:
+                                mentions = TripleExtractor.build_mentions(
+                                    triples, sentence, context=context, language=language)
+                                for t, ms in zip(triples, mentions):
+                                    out.put_nowait(
+                                        (t, asyncio.ensure_future(resolve(t, ms, rank))))
+                            rank += 1
+                out.put_nowait(done)
+            except BaseException as e:
+                out.put_nowait(e)
+                if not isinstance(e, Exception):
+                    raise
+
+        from_extractor = extract is None
+        chosen = unit or (getattr(self._extractor, 'unit', 'sentence')
+                          if from_extractor else 'sentence')
+        units = self.units_of(
+            text, chosen, getattr(self._extractor, 'max_unit_words', None)
+            if from_extractor else None)
+        size = max(1, self._extractor.batch_size) if from_extractor else 1
+        queues = [asyncio.Queue() for _ in range(0, len(units), size)]
+        tasks = [asyncio.ensure_future(process(i, units[i:i + size], queues[i // size]))
                  for i in range(0, len(units), size)]
         resolved: list[asyncio.Future] = []
         try:
-            for task in tasks:
-                for triple, pending in await task:
+            for out in queues:
+                while True:
+                    item = await out.get()
+                    if item is done:
+                        break
+                    if isinstance(item, BaseException):
+                        raise item
+                    triple, pending = item
                     if pending is None:
                         yield _Linked(triple)
                     else:
@@ -708,9 +906,12 @@ class KBEL:
         language: str | None,
         search_limit: int,
         max_concurrency: int,
+        extract: Any = None,
+        unit: str | None = None,
     ) -> AsyncIterator[Statement]:
         seen: set[Statement] = set()
-        stream = self._astream(text, language, search_limit, max_concurrency, 1)
+        stream = self._astream(text, language, search_limit, max_concurrency, 1,
+                               extract=extract, unit=unit)
         async with contextlib.aclosing(stream):
             async for linked in stream:
                 statement = self._to_statement(linked)
@@ -809,7 +1010,7 @@ class KBEL:
         raise AssertionError('unreachable')
 
     def _candidates(self, mention: Mention, limit: int) -> list[Candidate]:
-        kb = self._knowledge_base
+        kb = self.knowledge_base
         if mention.entity_type is EntityType.ITEM:
             found = kb.item_descriptor(search=mention.term, limit=limit)
         elif mention.entity_type is EntityType.PROPERTY:

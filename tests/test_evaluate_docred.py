@@ -78,6 +78,7 @@ DOC = {
 def dataset(tmp_path):
     path = tmp_path / 'dev.json'
     path.write_text(json.dumps([DOC, {**DOC, 'title': 'Copy'}]))
+    (tmp_path / 'rel_info.json').write_text(json.dumps({'P17': 'country', 'P159': 'headquarters location'}))
     return path
 
 
@@ -110,7 +111,30 @@ def test_gold_keeps_only_entity_triples_unless_literals_are_included(dataset):
     assert ('Q1', 'P571', 'time:2006-01-01') in with_literals and len(with_literals) == 4
     assert ('Q58976', 'P131', 'string:Nowhere') in with_literals
     assert all(g['subject'].startswith('Q') for g in with_literals.values())
-    assert ev.gold_triples(doc)[('Q1', 'P17', 'Q41')]['surface'] == ['Skai TV', None, 'Greece']
+    assert ev.gold_triples(doc)[('Q1', 'P17', 'Q41')]['surface'] == ['Skai TV', 'country', 'Greece']
+
+
+def test_predicates_get_their_label_from_rel_info(dataset):
+    doc = dr.load_dataset(dataset)[0]
+    labels = {t['predicate']['uri'].rsplit('/', 1)[1]: t['predicate']['surfaceform']
+              for t in doc['triples']}
+    assert labels['P17'] == 'country' and labels['P159'] == 'headquarters location'
+    assert labels['P131'] is None
+
+
+def test_without_rel_info_predicates_have_no_surface_form(dataset, monkeypatch, tmp_path):
+    (dataset.parent / 'rel_info.json').unlink()
+    monkeypatch.setattr(dr, 'DATA_DIR', tmp_path / 'nowhere')
+    doc = dr.load_dataset(dataset)[0]
+    assert {t['predicate']['surfaceform'] for t in doc['triples']} == {None}
+
+
+def test_every_relation_of_the_real_dataset_has_a_label():
+    path = dr.DATA_DIR / 'dev_sample.json'
+    if not path.exists() or not (dr.DATA_DIR / 'rel_info.json').exists():
+        pytest.skip('Linked-DocRED sample not downloaded')
+    for doc in dr.load_dataset(path):
+        assert all(t['predicate']['surfaceform'] for t in doc['triples'])
 
 
 def test_max_sentences_uses_the_evidence(dataset):

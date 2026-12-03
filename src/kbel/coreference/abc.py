@@ -78,6 +78,8 @@ class CoreferenceResolver:
     registry: Final[dict[str, type['CoreferenceResolver']]] = {}
     builtin: Final[dict[str, str]] = {
         'fastcoref': 'kbel.coreference.fastcoref',
+        'spacy': 'kbel.coreference.spacy_coref',
+        'maverick': 'kbel.coreference.maverick_coref',
     }
 
     @classmethod

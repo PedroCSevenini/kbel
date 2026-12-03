@@ -52,8 +52,12 @@ class ScriptedKG:
 
 def test_kggen_cleans_and_dedupes():
     e = TripleExtractor('kggen', kg=ScriptedKG())
-    assert e.extract('Alan Turing  invented the  Turing machine.') == [
+    assert list(e.extract('Alan Turing  invented the  Turing machine.')) == [
         Triple('Alan Turing', 'invented', 'the Turing machine')]
+
+async def acollect(iterator):
+    return [item async for item in iterator]
+
 
 
 def test_kggen_batch_runs_texts_concurrently():
@@ -61,7 +65,7 @@ def test_kggen_batch_runs_texts_concurrently():
     e = TripleExtractor('kggen', kg=kg)
     texts = list(RELATIONS)[:2]
     start = time.perf_counter()
-    result = asyncio.run(e.aextract_batch(texts))
+    result = asyncio.run(acollect(e.aextract_batch(texts)))
     assert time.perf_counter() - start < 0.35
     assert result == [[Triple('Turing', 'was born in', 'London')],
                       [Triple('Alan Turing', 'died in', 'Wilmslow')]]
@@ -72,7 +76,7 @@ def test_cluster_maps_entities_across_the_batch_but_not_edges_by_default():
     kg = ScriptedKG(entity_clusters={'Alan Turing': {'Alan Turing', 'Turing'}},
                     edge_clusters={'birth and death': {'was born in', 'died in'}})
     e = TripleExtractor('kggen-cluster', kg=kg, context='biographies')
-    result = e.extract_batch(['Turing was born in London.', 'Alan Turing died in Wilmslow.'])
+    result = list(e.extract_batch(['Turing was born in London.', 'Alan Turing died in Wilmslow.']))
     assert result == [[Triple('Alan Turing', 'was born in', 'London')],
                       [Triple('Alan Turing', 'died in', 'Wilmslow')]]
     [(merged, context)] = kg.clustered
@@ -82,20 +86,20 @@ def test_cluster_maps_entities_across_the_batch_but_not_edges_by_default():
 def test_cluster_edges_option():
     kg = ScriptedKG(edge_clusters={'birth and death': {'was born in', 'died in'}})
     e = TripleExtractor('kggen-cluster', kg=kg, cluster_edges=True)
-    assert e.extract('Turing was born in London.') == [
+    assert list(e.extract('Turing was born in London.')) == [
         Triple('Turing', 'birth and death', 'London')]
 
 
 def test_cluster_drops_self_loops_created_by_merging():
     kg = ScriptedKG(entity_clusters={'London': {'London', 'Turing'}})
     e = TripleExtractor('kggen-cluster', kg=kg)
-    assert e.extract('Turing was born in London.') == []
+    assert list(e.extract('Turing was born in London.')) == []
 
 
 def test_cluster_skips_the_llm_when_there_is_nothing_to_cluster():
     kg = ScriptedKG()
     e = TripleExtractor('kggen-cluster', kg=kg)
-    assert e.extract_batch(['Nothing here.', 'Nor here.']) == [[], []]
+    assert list(e.extract_batch(['Nothing here.', 'Nor here.'])) == [[], []]
     assert kg.clustered == []
 
 
@@ -110,7 +114,8 @@ def test_construct_sends_batches_to_kggen_cluster(monkeypatch):
     kg = ScriptedKG(entity_clusters={'Alan Turing': {'Turing', 'Alan Turing'}})
     e = TripleExtractor('kggen-cluster', kg=kg, batch_size=2)
     kbel = KBEL('empty', disambiguator='naive', extractor=e)
-    statements = list(kbel.construct('Turing was born in London. Alan Turing died in Wilmslow.'))
+    statements = list(kbel.construct('Turing was born in London. Alan Turing died in Wilmslow.',
+                                          unit='sentence'))
     assert {str(s.subject.iri.content).rsplit('/', 1)[1] for s in statements} == {'Alan_Turing'}
     assert len(kg.clustered) == 1
 
@@ -128,5 +133,5 @@ def test_real_kggen_through_openrouter():
     if not key:
         pytest.skip('no OpenRouter key')
     e = TripleExtractor('kggen', api_key=key)
-    triples = e.extract('Python was created by Guido van Rossum.')
+    triples = list(e.extract('Python was created by Guido van Rossum.'))
     assert any('Guido' in t.subject or 'Guido' in t.object for t in triples)

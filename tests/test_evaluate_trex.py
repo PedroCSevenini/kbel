@@ -12,6 +12,7 @@ import pytest
 
 from kif_lib import TimeDatatype
 
+from kbel.constructors import Constructor
 from kbel.core.candidate import Candidate
 from kbel.core.kbel import KBEL
 from kbel.core.results import DisambiguationResult
@@ -626,3 +627,86 @@ def test_value_keys_compare_entities_by_id_and_literals_by_value():
     assert ev.gold_value_key(WD + 'Q42') == 'Q42'
     assert ev.is_entity_id('Q42') and ev.is_entity_id('P31')
     assert not ev.is_entity_id('time:1815-12-10') and not ev.is_entity_id('unknown')
+
+
+class AdaSolution(Constructor, strategy_name='test-trex-solution'):
+    def __init__(self, strategy_name, born='Q84'):
+        super().__init__()
+        self.born = born
+
+    def _construct(self, text, language=None):
+        from kif_lib import Item, Property, Statement, ValueSnak
+        if 'born' in text:
+            yield Statement(Item(WD + 'Q7259'),
+                            ValueSnak(Property(WD + 'P19'), Item(WD + self.born)))
+
+
+def test_a_complete_solution_is_evaluated_like_the_pipeline(dataset, tmp_path):
+    out = tmp_path / 'solution.jsonl'
+    code = ev.main(['run', '--dataset', str(dataset), '-o', str(out), '--constructor',
+                    'test-trex-solution', '-X', 'born=Q84', '--no-progress', '--no-summary',
+                    '--retry-backoff', '0', '--env-file', '/dev/null'])
+    assert code == 0
+    q1, q2, q3 = records(out)
+    assert q1['metrics']['strict']['tp'] == 1 and q1['metrics']['strict']['predicted'] == 1
+    assert q1['statements'][0]['correct'] is True
+    assert q2['metrics']['strict']['tp'] == 1
+    assert q3['metrics']['strict']['predicted'] == 0
+    assert q1['extracted_triples'] == [] and q1['timing']['total_s'] >= 0
+    assert q1['timing']['search']['calls'] == 0
+    config = json.loads((tmp_path / 'solution.jsonl.config.json').read_text())['fingerprint']
+    assert config['constructor'] == 'test-trex-solution'
+    assert config['constructor_options'] == {'born': 'Q84'}
+    with pytest.raises(SystemExit, match='another configuration'):
+        ev.main(['run', '--dataset', str(dataset), '-o', str(out), '--constructor',
+                 'test-trex-solution', '-X', 'born=Q1', '--no-progress', '--env-file', '/dev/null'])
+    with pytest.raises(SystemExit, match='Unknown constructor'):
+        ev.main(['run', '--dataset', str(dataset), '-o', str(tmp_path / 'x.jsonl'),
+                 '--constructor', 'nope', '--env-file', '/dev/null'])
+    ev.main(['summary', str(out)])
+    assert ev.default_output(ev.build_parser().parse_args(
+        ['run', '--constructor', 'my-solution'])).name == 'trex_wikidata_my-solution_naive.jsonl'
+
+
+class ParagraphTriples(Constructor, strategy_name='test-trex-hybrid'):
+    def __init__(self, strategy_name):
+        super().__init__()
+
+    def _construct(self, text, language=None):
+        raise AssertionError('uses aconstruct_with')
+
+    async def _aconstruct(self, text, language=None):
+        def extract(texts):
+            return [[Triple('Ada', 'place of birth', 'London')] if 'London' in t else
+                    [Triple('Ada', 'place of birth', 'Paris')] for t in texts]
+
+        async for st in self.kbel.aconstruct_with(text, extract, language=language):
+            yield st
+
+
+def test_a_hybrid_solution_keeps_the_stage_traces_and_the_diagnosis(dataset, tmp_path):
+    out = tmp_path / 'hybrid.jsonl'
+    code = ev.main(['run', '--dataset', str(dataset), '-o', str(out), '--constructor',
+                    'test-trex-hybrid', '--disambiguator', 'test-trex-first', '--no-progress',
+                    '--no-summary', '--retry-backoff', '0', '--env-file', '/dev/null'])
+    assert code == 0
+    q1, q2, q3 = records(out)
+    assert q1['metrics']['strict']['tp'] == 1
+    assert q1['timing']['search']['calls'] > 0 and q1['timing']['disambiguation']['calls'] > 0
+    assert q1['timing']['extraction']['calls'] == 1
+    assert [t['object'] for t in q1['extracted_triples']] == ['London']
+    assert q1['extracted_triples'][0]['stage'] == 'correct'
+    assert q1['n_sentences_kbel'] == 1
+    assert q2['extracted_triples'][0]['stage'] == 'entity_search' or \
+        q2['extracted_triples'][0]['correct'] is False
+    config = json.loads((tmp_path / 'hybrid.jsonl.config.json').read_text())['fingerprint']
+    assert config['disambiguator'] == 'test-trex-first' and config['knowledge_base'] == 'wikidata'
+
+
+def test_wikontic_extractor_gets_the_model_the_endpoint_and_the_key(monkeypatch):
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'secret')
+    opts, logged = ev.plugin_options('wikontic', {'language': 'en'}, args_for_llm())
+    assert opts == {'model': ev.DEFAULT_LLM_MODEL, 'base_url': ev.OPENROUTER_ENDPOINT,
+                    'language': 'en', 'api_key': 'secret'}
+    assert logged['api_key'] == '<env:OPENROUTER_API_KEY>'
+    assert ev.EXTRACTOR_MODULES['wikontic'] == 'kbel.extractors.wikontic'

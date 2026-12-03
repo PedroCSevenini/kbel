@@ -65,13 +65,13 @@ def test_close_and_context_manager_close_the_server():
 
 def test_extract_rejects_empty_text():
     with pytest.raises(AssertionError):
-        TripleExtractor('openie', server=FakeServer()).extract('   ')
+        list(TripleExtractor('openie', server=FakeServer()).extract('   '))
 
 
 def test_prompt_is_ignored():
     server = FakeServer(openie(('A', 'is', 'B1')))
     extractor = TripleExtractor('openie', server=server)
-    assert as_tuples(extractor.extract('A is B1.', prompt='ignored')) == [
+    assert as_tuples(list(extractor.extract('A is B1.', prompt='ignored'))) == [
         ('A', 'is', 'B1')]
 
 
@@ -79,7 +79,7 @@ def test_prompt_is_ignored():
 
 def test_default_properties_sent():
     server = FakeServer()
-    TripleExtractor('openie', server=server).extract('Some text.')
+    list(TripleExtractor('openie', server=server).extract('Some text.'))
 
     _, props = server.requests[0]
     assert 'parse' in props['annotators'].split(',')
@@ -91,7 +91,7 @@ def test_properties_override_defaults():
     server = FakeServer()
     extractor = TripleExtractor(
         'openie', server=server, properties={'openie.triple.strict': 'false'})
-    extractor.extract('Some text.')
+    list(extractor.extract('Some text.'))
 
     _, props = server.requests[0]
     assert props['openie.triple.strict'] == 'false'
@@ -104,8 +104,8 @@ def test_properties_override_defaults():
 ])
 def test_citation_removal(remove, expected):
     server = FakeServer()
-    TripleExtractor('openie', server=server, remove_citations=remove).extract(
-        'indentation,[38] an extensive library.')
+    list(TripleExtractor('openie', server=server, remove_citations=remove).extract(
+        'indentation,[38] an extensive library.'))
     assert server.requests[0][0] == expected
 
 
@@ -130,9 +130,9 @@ def test_citation_regex(text, expected):
 ])
 def test_parenthetical_removal(remove, expected):
     server = FakeServer()
-    TripleExtractor('openie', server=server, remove_parentheticals=remove).extract(
+    list(TripleExtractor('openie', server=server, remove_parentheticals=remove).extract(
         'Alan Turing (/ˈtjʊərɪŋ/; 23 June 1912 – 7 June 1954) was an English '
-        'mathematician (and logician (sic)).')
+        'mathematician (and logician (sic)).'))
     assert server.requests[0][0] == expected
 
 
@@ -172,7 +172,7 @@ COREF_RESPONSE = {
 
 def test_coref_replaces_pronouns_and_possessives():
     extractor = TripleExtractor('openie', server=FakeServer(COREF_RESPONSE))
-    assert as_tuples(extractor.extract('...')) == [
+    assert as_tuples(list(extractor.extract('...'))) == [
         ('Alan Turing', 'was', 'mathematician'),
         ('Alan Turing', 'formalised', 'algorithms'),
         ("Alan Turing's work", 'helped', 'Allies'),
@@ -184,7 +184,7 @@ def test_coref_replaces_pronouns_and_possessives():
 def test_coref_can_be_disabled():
     server = FakeServer(COREF_RESPONSE)
     extractor = TripleExtractor('openie', server=server, resolve_coref=False)
-    subjects = [t.subject for t in extractor.extract('...')]
+    subjects = [t.subject for t in list(extractor.extract('...'))]
 
     assert 'He' in subjects and 'his work' in subjects
     annotators = server.requests[0][1]['annotators'].split(',')
@@ -193,7 +193,7 @@ def test_coref_can_be_disabled():
 
 def test_coref_annotators_are_requested():
     server = FakeServer()
-    TripleExtractor('openie', server=server).extract('Some text.')
+    list(TripleExtractor('openie', server=server).extract('Some text.'))
     annotators = server.requests[0][1]['annotators'].split(',')
     assert annotators.index('ner') < annotators.index('coref') < annotators.index('openie')
     assert 'parse' in annotators
@@ -205,7 +205,7 @@ def test_coref_without_spans_keeps_text():
         {'subject': 'He', 'relation': 'was', 'object': 'there'}]}],
         'corefs': COREF_RESPONSE['corefs']}
     extractor = TripleExtractor('openie', server=FakeServer(response))
-    assert as_tuples(extractor.extract('...')) == [('He', 'was', 'there')]
+    assert as_tuples(list(extractor.extract('...'))) == [('He', 'was', 'there')]
 
 
 # -- response parsing -------------------------------------------------------
@@ -223,7 +223,7 @@ def test_parse_dedups_normalizes_and_filters():
     ]})
     extractor = TripleExtractor('openie', server=server)
 
-    assert extractor.extract('...') == [
+    assert list(extractor.extract('...')) == [
         Triple('Barack Obama', 'was born in', 'Hawaii'),
         Triple('He', 'was', 'president'),
     ]
@@ -232,7 +232,7 @@ def test_parse_dedups_normalizes_and_filters():
 def test_min_object_chars():
     server = FakeServer(openie(('X', 'is', 'a')))
     extractor = TripleExtractor('openie', server=server, min_object_chars=0)
-    assert as_tuples(extractor.extract('...')) == [('X', 'is', 'a')]
+    assert as_tuples(list(extractor.extract('...'))) == [('X', 'is', 'a')]
 
     with pytest.raises(ValueError):
         TripleExtractor('openie', server=FakeServer(), min_object_chars=-1)
@@ -252,7 +252,7 @@ VARIANTS = openie(
 
 def test_remove_subsumed_keeps_the_most_specific_objects():
     extractor = TripleExtractor('openie', server=FakeServer(VARIANTS))
-    assert as_tuples(extractor.extract('...')) == [
+    assert as_tuples(list(extractor.extract('...'))) == [
         ('Python', 'ease-of-writing with', 'use of significant indentation'),
         ('Python', 'supports', 'multiple programming paradigms'),
         ('Python', 'is', 'high-level'),
@@ -264,7 +264,7 @@ def test_remove_subsumed_keeps_the_most_specific_objects():
 def test_remove_subsumed_can_be_disabled():
     extractor = TripleExtractor(
         'openie', server=FakeServer(VARIANTS), remove_subsumed=False)
-    assert len(extractor.extract('...')) == 8
+    assert len(list(extractor.extract('...'))) == 8
 
 
 def test_predicate_variants_keep_the_shortest_predicate():
@@ -471,7 +471,7 @@ def real_extractor():
 
 @pytest.mark.integration
 def test_real_simple_sentence(real_extractor):
-    triples = as_tuples(real_extractor.extract('Barack Obama was born in Hawaii.'))
+    triples = as_tuples(list(real_extractor.extract('Barack Obama was born in Hawaii.')))
     assert ('Barack Obama', 'was born in', 'Hawaii') in triples
 
 
@@ -484,7 +484,7 @@ def test_real_long_sentence_with_citation(real_extractor):
         '("batteries-included") standard library, and garbage collection. '
         'Python supports multiple programming paradigms but with an emphasis '
         'on object-oriented programming and dynamic typing')
-    triples = as_tuples(real_extractor.extract(text))
+    triples = as_tuples(list(real_extractor.extract(text)))
 
     assert ('Python', 'supports', 'multiple programming paradigms') in triples
     assert all('38' not in part for t in triples for part in t)
@@ -498,7 +498,7 @@ def test_real_pronouns_and_parentheticals(real_extractor):
         'computer science.[7] He formalised the concepts of algorithm and computation '
         'with the Turing machine. He also contributed the Turing test to philosophy of '
         'artificial intelligence.')
-    triples = as_tuples(real_extractor.extract(text))
+    triples = as_tuples(list(real_extractor.extract(text)))
     subjects = {s for s, _, _ in triples}
 
     assert ('Alan Mathison Turing', 'was regarded as',

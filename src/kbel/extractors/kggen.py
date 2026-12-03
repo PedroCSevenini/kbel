@@ -4,6 +4,7 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 from kbel.core.triple import Triple
@@ -39,6 +40,9 @@ class KGGenTripleExtractor(TripleExtractor, strategy_name='kggen'):
     """
 
     DEFAULT_MODEL = 'openrouter/openai/gpt-4o-mini'
+
+    unit = 'paragraph'
+    max_unit_words = 250
 
     def __init__(
         self,
@@ -111,10 +115,10 @@ class KGGenTripleExtractor(TripleExtractor, strategy_name='kggen'):
         with ThreadPoolExecutor(min(self.max_workers, len(texts))) as pool:
             return list(pool.map(self._generate, texts))
 
-    def _extract(self, text: str, prompt: Any = None) -> list[Triple]:
+    def _extract(self, text: str, prompt: Any = None) -> Iterator[Triple]:
         if prompt is not None:
             LOG.debug('`prompt` has no effect in the KGGen extractors.')
-        return self._triples(self._generate(text).relations)
+        yield from self._triples(self._generate(text).relations)
 
 
 class KGGenClusterTripleExtractor(KGGenTripleExtractor, strategy_name='kggen-cluster'):
@@ -144,17 +148,21 @@ class KGGenClusterTripleExtractor(KGGenTripleExtractor, strategy_name='kggen-clu
         return {variant: rep for rep, variants in (clusters or {}).items()
                 for variant in variants if variant != rep}
 
-    def _extract(self, text: str, prompt: Any = None) -> list[Triple]:
-        return self._extract_batch([text], prompt)[0]
+    def _extract(self, text: str, prompt: Any = None) -> Iterator[Triple]:
+        [triples] = self._extract_batch([text], prompt)
+        return triples
 
-    def _extract_batch(self, texts: list[str], prompt: Any = None) -> list[list[Triple]]:
+    def _extract_batch(self, texts: list[str], prompt: Any = None) -> Iterator[list[Triple]]:
         if prompt is not None:
             LOG.debug('`prompt` has no effect in the KGGen extractors.')
         graphs = self._generate_all(texts)
         merged = self._kg.aggregate(graphs)
         if not merged.relations:
-            return [[] for _ in texts]
+            for _ in texts:
+                yield []
+            return
         clustered = self._kg.cluster(merged, context=self.context)
         entity_of = self._representatives(clustered.entity_clusters)
         edge_of = self._representatives(clustered.edge_clusters) if self.cluster_edges else {}
-        return [self._triples(g.relations, entity_of, edge_of) for g in graphs]
+        for g in graphs:
+            yield self._triples(g.relations, entity_of, edge_of)

@@ -266,3 +266,24 @@ def test_extractor_iterates_over_a_stream_of_texts_in_batches():
 
     assert asyncio.run(run()) == (['x', 'y', 'z'], ['x', 'y', 'z'])
     assert list(e.iter_extract_batch([])) == []
+
+
+def test_blocking_iterators_reuse_one_event_loop_between_calls():
+    loops = []
+
+    class Remember(TripleExtractor, strategy_name='test-iter-loop'):
+        def __init__(self, strategy_name, **kwargs):
+            super().__init__(**kwargs)
+
+        def _extract(self, text, prompt=None):
+            return []
+
+        async def _aextract(self, text, prompt=None):
+            loops.append(asyncio.get_running_loop())
+            return
+            yield
+
+    k = KBEL('empty', extractor=TripleExtractor('test-iter-loop'))
+    list(k.extract('One.'))
+    list(k.extract('Two.'))
+    assert len(loops) == 2 and loops[0] is loops[1] and not loops[0].is_closed()

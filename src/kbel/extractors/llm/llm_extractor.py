@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+from collections.abc import AsyncIterator, Iterator
 from typing import Any, Literal, Optional, TYPE_CHECKING
 
 from kbel.core.triple import Triple
@@ -36,6 +37,9 @@ class LLMTripleExtractor(TripleExtractor, strategy_name='llm'):
     """
 
     _model: "BaseChatModel"
+
+    unit = 'paragraph'
+    max_unit_words = 250
 
     def __init__(
         self,
@@ -87,7 +91,7 @@ class LLMTripleExtractor(TripleExtractor, strategy_name='llm'):
     def model(self) -> "BaseChatModel":
         return self._model
 
-    def _extract(self, text, prompt = None) -> list[Triple]:
+    def _extract(self, text, prompt = None) -> Iterator[Triple]:
         """Extracts triples from a text using the LLM.
 
         Args:
@@ -99,19 +103,22 @@ class LLMTripleExtractor(TripleExtractor, strategy_name='llm'):
         """
         chain = self._chain(prompt)
         try:
-            return chain.invoke({'text': text})
+            triples = chain.invoke({'text': text})
         except Exception as e:
             LOG.warning(f'Exception occurred while extracting triples: {e}')
             raise
+        yield from triples
 
-    async def _aextract(self, text, prompt = None) -> list[Triple]:
+    async def _aextract(self, text, prompt = None) -> AsyncIterator[Triple]:
         """Async version of `_extract`, using the model's native `ainvoke`."""
         chain = self._chain(prompt)
         try:
-            return await chain.ainvoke({'text': text})
+            triples = await chain.ainvoke({'text': text})
         except Exception as e:
             LOG.warning(f'Exception occurred while extracting triples: {e}')
             raise
+        for triple in triples:
+            yield triple
 
     def _chain(self, prompt = None):
         """Builds the extraction chain (prompt | model | parser).

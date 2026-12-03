@@ -4,6 +4,7 @@
 import logging
 import re
 import threading
+from collections.abc import Iterator
 from typing import Any
 
 from kbel.core.text import split_sentences
@@ -318,11 +319,12 @@ class MREBELTripleExtractor(
                 sequences[i] = beams
         return sequences
 
-    def _extract_batch(self, texts: list[str], prompt: Any = None) -> list[list[Triple]]:
-        return [self._triples(beams) for beams in self._sequences(texts)]
+    def _extract_batch(self, texts: list[str], prompt: Any = None) -> Iterator[list[Triple]]:
+        for beams in self._sequences(texts):
+            yield self._triples(beams)
 
-    def _extract(self, text: str, prompt: Any = None) -> list[Triple]:
+    def _extract(self, text: str, prompt: Any = None) -> Iterator[Triple]:
         chunks = (split_sentences(text) if self._split_sentences else None) or [text]
         triples = self._triples([seq for beams in self._sequences(chunks) for seq in beams])
         LOG.info("Extracted %d unique triples from input text.", len(triples))
-        return triples
+        yield from triples

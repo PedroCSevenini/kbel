@@ -106,34 +106,38 @@ def test_no_install_without_permission(monkeypatch, tmp_path):
 
 def test_relik_extractor_uses_text_spans(worker):
     e = TripleExtractor('relik', worker=worker)
-    assert e.extract('Ada met Bob.') == [Triple('Ada', 'related to', 'Bob')]
+    assert list(e.extract('Ada met Bob.')) == [Triple('Ada', 'related to', 'Bob')]
     assert e.batch_size == 8
+
+async def acollect(iterator):
+    return [item async for item in iterator]
+
 
 
 def test_relik_extractor_batch_and_async(worker):
     e = TripleExtractor('relik', worker=worker, batch_size=2)
     texts = ['Ada met Bob.', 'Carl saw Dan.', 'Eve likes Fay.']
-    assert asyncio.run(e.aextract_batch(texts)) == [
+    assert asyncio.run(acollect(e.aextract_batch(texts))) == [
         [Triple('Ada', 'related to', 'Bob')], [Triple('Carl', 'related to', 'Dan')],
         [Triple('Eve', 'related to', 'Fay')]]
 
 
 def test_min_confidence(worker):
     e = TripleExtractor('relik', worker=worker, min_confidence=0.5)
-    assert e.extract('Ada weak Bob.') == []
-    assert e.extract('Ada met Bob.') != []
+    assert list(e.extract('Ada weak Bob.')) == []
+    assert list(e.extract('Ada met Bob.')) != []
 
 
 def test_cie_uses_linked_titles(worker):
     e = TripleExtractor('relik-cie', worker=worker)
-    assert e.extract('Ada met Bob.') == [Triple('Linked Ada', 'related to', 'Bob')]
+    assert list(e.extract('Ada met Bob.')) == [Triple('Linked Ada', 'related to', 'Bob')]
 
 
 def test_cie_options(worker):
     spans = TripleExtractor('relik-cie', worker=worker, use_entity_titles=False)
-    assert spans.extract('Ada met Bob.') == [Triple('Ada', 'related to', 'Bob')]
+    assert list(spans.extract('Ada met Bob.')) == [Triple('Ada', 'related to', 'Bob')]
     linked_only = TripleExtractor('relik-cie', worker=worker, keep_unlinked=False)
-    assert linked_only.extract('Ada met Bob.') == []
+    assert list(linked_only.extract('Ada met Bob.')) == []
 
 
 def test_unknown_option_is_rejected(worker):
@@ -156,7 +160,7 @@ def test_construct_with_relik(worker, monkeypatch):
     monkeypatch.setattr(worker, 'annotate', lambda texts, **kw: calls.append(texts) or original(texts, **kw))
     kbel = KBEL('empty', disambiguator='naive', extractor=e)
     assert len(list(kbel.construct('Ada met Bob. Carl saw Dan. Eve likes Fay.'))) == 1
-    assert calls == [['Ada met Bob.', 'Carl saw Dan.'], ['Eve likes Fay.']]
+    assert sorted(calls) == [['Ada met Bob.', 'Carl saw Dan.'], ['Eve likes Fay.']]
 
 
 @pytest.mark.integration
@@ -167,7 +171,7 @@ def test_real_relik_relation_extraction():
     e = TripleExtractor('relik', python=python, model_name='relik-ie/relik-relation-extraction-small',
                         auto_install=False)
     try:
-        triples = e.extract('Michael Jordan played for the Chicago Bulls in the NBA.')
+        triples = list(e.extract('Michael Jordan played for the Chicago Bulls in the NBA.'))
     finally:
         e.close()
     assert any('Jordan' in t.subject for t in triples)
@@ -177,5 +181,5 @@ def test_retriever_runs_without_dataloader_processes(worker, monkeypatch):
     sent = []
     monkeypatch.setattr(worker, 'annotate', lambda texts, **kw: sent.append(kw) or [
         {'spans': [], 'triplets': []} for _ in texts])
-    TripleExtractor('relik', worker=worker, top_k=20).extract('Ada met Bob.')
+    list(TripleExtractor('relik', worker=worker, top_k=20).extract('Ada met Bob.'))
     assert sent == [{'timeout': None, 'top_k': 20, 'num_workers': 0}]

@@ -73,7 +73,7 @@ class NativeAsyncExtractor(TripleExtractor, strategy_name='test-native-extract')
     async def _aextract(self, text, prompt=None):
         self.calls.append(text)
         await asyncio.sleep(0)
-        return [Triple(text.split()[0], 'mentions', 'something')]
+        yield Triple(text.split()[0], 'mentions', 'something')
 
 
 async def ticker(stop: asyncio.Event) -> int:
@@ -119,27 +119,31 @@ def test_adisambiguate_rejects_empty_candidates():
 
 # -- TripleExtractor.aextract --------------------------------------------------
 
+async def acollect(iterator):
+    return [item async for item in iterator]
+
+
 def test_aextract_returns_the_same_as_extract():
     e = TripleExtractor('test-slow-extract', delay=0)
-    assert asyncio.run(e.aextract('Snails.')) == e.extract('Snails.')
+    assert asyncio.run(acollect(e.aextract('Snails.'))) == list(e.extract('Snails.'))
 
 
 def test_default_aextract_does_not_block_the_event_loop():
     e = TripleExtractor('test-slow-extract', delay=0.3)
-    triples, ticks = asyncio.run(run_with_ticker(e.aextract('Snails.')))
+    triples, ticks = asyncio.run(run_with_ticker(acollect(e.aextract('Snails.'))))
     assert triples == [Triple('Snails', 'is', 'slow')]
     assert ticks >= 5
 
 
 def test_aextract_rejects_empty_text():
     with pytest.raises(AssertionError):
-        asyncio.run(TripleExtractor('test-slow-extract').aextract('  '))
+        TripleExtractor('test-slow-extract').aextract('  ')
 
 
 def test_aextract_renders_graph(tmp_path):
     path = tmp_path / 'g.dot'
-    asyncio.run(TripleExtractor('test-slow-extract', delay=0).aextract(
-        'Snails.', graph=True, graph_path=path))
+    asyncio.run(acollect(TripleExtractor('test-slow-extract', delay=0).aextract(
+        'Snails.', graph=True, graph_path=path)))
     assert '"Snails" -> "slow"' in path.read_text()
 
 
@@ -252,7 +256,8 @@ class Batched(TripleExtractor, strategy_name='test-batched'):
 
     def _extract_batch(self, texts, prompt=None):
         self.batches.append(list(texts))
-        return [[Triple(t.split()[0], 'is', 'one')] for t in texts]
+        for t in texts:
+            yield [Triple(t.split()[0], 'is', 'one')]
 
 
 def test_construct_extracts_sentences_in_batches(scripted_search):
@@ -266,8 +271,49 @@ def test_construct_extracts_sentences_in_batches(scripted_search):
 def test_default_batch_runs_texts_concurrently():
     e = TripleExtractor('test-slow-extract', delay=0.2)
     start = time.perf_counter()
-    result = asyncio.run(e.aextract_batch(['A.', 'B.', 'C.']))
+    result = asyncio.run(acollect(e.aextract_batch(['A.', 'B.', 'C.'])))
     assert result == [[Triple('A', 'is', 'slow')], [Triple('B', 'is', 'slow')],
                       [Triple('C', 'is', 'slow')]]
     assert time.perf_counter() - start < 0.5
-    assert e.extract_batch(['A.']) == [[Triple('A', 'is', 'slow')]]
+    assert list(e.extract_batch(['A.'])) == [[Triple('A', 'is', 'slow')]]
+
+
+def test_extract_is_lazy_and_yields_as_triples_are_found():
+    produced = []
+
+    class Streaming(TripleExtractor, strategy_name='test-streaming'):
+        def __init__(self, strategy_name, **kwargs):
+            super().__init__(**kwargs)
+
+        def _extract(self, text, prompt=None):
+            for word in text.split():
+                produced.append(word)
+                yield Triple(word, 'is', 'word')
+
+    iterator = TripleExtractor('test-streaming').extract('a b c')
+    assert produced == []
+    assert next(iterator) == Triple('a', 'is', 'word')
+    assert produced == ['a']
+    assert [t.subject for t in iterator] == ['b', 'c']
+
+
+def test_extract_renders_the_graph_when_exhausted(tmp_path):
+    path = tmp_path / 'g.dot'
+    iterator = TripleExtractor('test-slow-extract', delay=0).extract(
+        'Snails.', graph=True, graph_path=path)
+    assert not path.exists()
+    list(iterator)
+    assert '"Snails" -> "slow"' in path.read_text()
+
+
+def test_extract_rejects_empty_text_when_called():
+    with pytest.raises(AssertionError):
+        TripleExtractor('test-slow-extract').extract('  ')
+    with pytest.raises(AssertionError):
+        TripleExtractor('test-slow-extract').extract_batch(['a', ' '])
+
+
+def test_aextract_batch_yields_in_order_as_texts_finish():
+    e = TripleExtractor('test-slow-extract', delay=0)
+    assert asyncio.run(acollect(e.aextract_batch(['A.', 'B.']))) == [
+        [Triple('A', 'is', 'slow')], [Triple('B', 'is', 'slow')]]

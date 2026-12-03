@@ -1,8 +1,9 @@
 <h1 align="center">KBEL</h1>
 
 <p align="center">
-  <b>Knowledge Base Entity Linking</b><br>
-  Link text to Wikidata (and other knowledge bases), from a single mention to a whole document.
+  <b>A framework for knowledge graph construction from text</b><br>
+  Coreference resolution, triple extraction, entity linking and disambiguation: use them together
+  as a pipeline, or each one on its own.
 </p>
 
 <p align="center">
@@ -11,32 +12,73 @@
   <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-orange">
 </p>
 
-KBEL is a Python framework that turns text into knowledge-base entities. It
-works at two levels:
+KBEL turns text into **knowledge graph statements**: it extracts
+subject–predicate–object triples from free text and links every part to the
+items and properties of a knowledge base such as Wikidata, producing
+[KIF](https://github.com/PUC-Behring-Institute-for-AI/kif) statements (items,
+properties, dates, quantities, strings, …). The name comes from where it
+started, *Knowledge Base Entity Linking*, which is still one of its building
+blocks; the library is now a framework for **knowledge graph construction**
+and for the NLP tasks that make it up.
 
-- **Entity linking.** Given a term and the sentence it appears in, find the
-  entity it refers to: *"Python"* in *"Python is a programming language"* is
-  `wd:Q28865`, not the snake.
-- **Knowledge graph construction.** Extract subject–predicate–object triples
-  from free text and link each part to an item or a property, producing
-  [KIF](https://github.com/PUC-Behring-Institute-for-AI/kif) statements.
-
-Every stage is a plugin chosen by name, so extraction, search and
-disambiguation strategies combine freely:
+Every stage is a plugin chosen by name, so strategies combine freely, and
+every stage is also usable **by itself**:
 
 ```mermaid
 flowchart LR
-    T([text]) --> C["<b>Coreference</b><br/>fastcoref (optional)"]
-    C --> E["<b>Extractor</b><br/>openie · mrebel · relik<br/>relik-cie · kggen · llm"]
-    E -- "triples → mentions" --> S["<b>Search</b><br/>wikidata · wikidata-vdb<br/>dbpedia · pubchem · …"]
-    S -- candidates --> D["<b>Disambiguator</b><br/>naive · sim · llm"]
-    D --> O([linked entities<br/>KIF statements])
+    T([text]) --> C["<b>Coreference</b><br/>fastcoref · spacy · maverick<br/>(optional)"]
+    C --> E["<b>Triple extraction</b><br/>openie · mrebel · relik · relik-cie<br/>kggen · llm · wikontic"]
+    E -- "triples → mentions" --> S["<b>Candidate search</b><br/>wikidata · wikidata-vdb<br/>dbpedia · pubchem · …"]
+    S -- candidates --> D["<b>Disambiguation</b><br/>naive · sim · llm"]
+    D --> O([KIF statements])
+```
+
+## What you can use it for
+
+| Task | Use | Plugins |
+|------|-----|---------|
+| **Knowledge graph construction**: text → statements | `kbel.construct(text)` | any combination of the rows below, or a [complete solution](#complete-solutions-constructors) |
+| **Coreference resolution**: make pronouns explicit | `CoreferenceResolver('fastcoref').resolve(text)` | [`fastcoref`, `spacy`, `maverick`](#coreference-resolvers) |
+| **Triple extraction**: text → `(subject, predicate, object)` | `TripleExtractor('mrebel').extract(text)` | [`openie`, `mrebel`, `relik`, `relik-cie`, `kggen`, `kggen-cluster`, `llm`, `wikontic`](#triple-extractors) |
+| **Entity linking and disambiguation**: resolve a mention to the knowledge-base entity it refers to | `kbel.link(mention)` | [`naive`, `sim`, `llm`](#disambiguators) over [any KIF search](#knowledge-bases) |
+| **Candidate retrieval**: look entities and properties up in a knowledge base | `kbel.candidates_lookup(mention)` | `wikidata`, `wikidata-vdb`, `dbpedia`, `pubchem`, … |
+| **Evaluation**: compare configurations on annotated data | `scripts/evaluate_*.py` | [T-REx and DocRED](#evaluation) |
+
+*Entity resolution* shows up at three levels: linking a mention to a
+knowledge-base entity (`link`), merging the mentions of one entity within a
+text (coreference; `kggen-cluster` also clusters equivalent entity names), and
+consolidating entity names with a Wikidata ontology (`wikontic`).
+
+Each stage has the same shape: a base class, plugins registered by name, a
+sync and an async API, and lazy iterators over many items. So a plugin you
+write for one task (a new coreference model, an extractor, a disambiguator)
+is usable on its own, in the pipeline, and in the benchmarks. Examples of
+the tasks on their own:
+
+```python
+from kbel import CoreferenceResolver, TripleExtractor, KBEL, Mention
+
+# coreference resolution, no knowledge base involved
+CoreferenceResolver('fastcoref').resolve('Marie Curie was born in Warsaw. She won the Nobel Prize.')
+# 'Marie Curie was born in Warsaw. Marie Curie won the Nobel Prize.'
+
+# triple extraction, no linking
+list(TripleExtractor('mrebel').extract('Marie Curie was born in Warsaw.'))
+# [Triple('Marie Curie', 'place of birth', 'Warsaw'), ...]
+
+# entity linking and disambiguation of a mention
+KBEL('wikidata', disambiguator='sim').link(
+    Mention(term='Python', text='Python is a programming language.'), limit=1)
+
+# the whole pipeline: knowledge graph construction
+KBEL('wikidata', disambiguator='sim', extractor='mrebel', coreference='fastcoref').construct(text)
 ```
 
 **Highlights**
 
-- 7 triple extractors, 3 disambiguators, a coreference stage and every KIF
-  search backend, all interchangeable.
+- 8 triple extractors, 3 coreference resolvers, 3 disambiguators and every
+  KIF search backend, all interchangeable; or plug in a complete graph
+  construction solution as a single plugin (`KBEL(constructor='my-solution')`).
 - `construct`: a lazy, concurrent text → statements pipeline that links each
   mention with its sentence *and* its paragraph as context.
 - Every statement KIF can express: items, properties and literal values
@@ -53,6 +95,7 @@ flowchart LR
 
 ## Contents
 
+- [What you can use it for](#what-you-can-use-it-for)
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [What you can do](#what-you-can-do)
@@ -68,6 +111,7 @@ flowchart LR
   - [Knowledge bases](#knowledge-bases)
   - [Disambiguators](#disambiguators)
   - [Coreference resolvers](#coreference-resolvers)
+  - [Complete solutions (constructors)](#complete-solutions-constructors)
   - [Triple extractors](#triple-extractors)
   - [Using LLMs](#using-llms)
 - [Data model](#data-model)
@@ -92,11 +136,13 @@ Everything else is an extra, so you only install what you use:
 |-------|---------|-------|
 | `similarity` | `sim` disambiguator | sentence-transformers |
 | `coreference` | `fastcoref` coreference resolver | fastcoref, spaCy (the model, ~500 MB, is downloaded on first use) |
+| *(none)* | `spacy` and `maverick` coreference resolvers | a Python 3.10 or 3.11 interpreter; each is installed in its own environment on first use |
 | `llm` | `llm` disambiguator and `llm` extractor | LangChain (OpenAI-compatible APIs, Ollama) |
 | `mrebel` | `mrebel` extractor | PyTorch, Transformers |
 | `openie` | `openie` extractor | Java; CoreNLP (~500 MB) is downloaded on first use |
 | `relik` | `relik` and `relik-cie` extractors | a Python 3.10 or 3.11 interpreter; ReLiK is installed in its own environment on first use |
 | `kggen` | `kggen` and `kggen-cluster` extractors | kg-gen (DSPy, LiteLLM) |
+| `wikontic` | `wikontic` extractor | Wikontic (installed from the fork below), PyTorch; a vector database in structured mode |
 | `evaluation` | the results notebook | pandas, matplotlib, jupyter |
 | `dev` | tests and tooling | pytest, ruff, … |
 
@@ -109,7 +155,7 @@ to install.
 
 ## Quick start
 
-Link a mention:
+Link a mention (entity linking):
 
 ```python
 from kbel import KBEL, Mention
@@ -122,7 +168,7 @@ for result in kbel.link(mention, limit=1):
 # Item(IRI('http://www.wikidata.org/entity/Q28865')) Python - general-purpose programming language
 ```
 
-Turn a text into knowledge-base statements:
+Turn a text into knowledge graph statements:
 
 ```python
 kbel = KBEL('wikidata', disambiguator='sim', extractor='mrebel')
@@ -226,9 +272,15 @@ Mention(term='place of birth', text='Marie Curie was born in Warsaw.',
 
 ### Extract triples
 
-`extract` is an **iterator**: the text is split into sentences, they are
+`extract` is an **iterator**: the text is split into units, they are
 extracted concurrently, and each triple is yielded, in text order, as soon
-as its sentence is done.
+as its unit is done. The unit is a property of the extractor: **sentences**
+for models trained on single sentences (`openie`, `mrebel`, `relik`) and
+**paragraphs** for LLM-based extractors (`llm`, `kggen`, `wikontic`), which
+need fewer calls and tokens that way and see more context. Override it per
+call with `unit='sentence'` or `unit='paragraph'`; paragraphs longer than
+the extractor's `max_unit_words` (250 for the LLM ones) are cut between
+sentences.
 
 ```python
 kbel.extractor = 'mrebel'
@@ -252,8 +304,9 @@ TripleExtractor.to_graphviz(triples, 'graph.dot')
 ```
 
 To extract from a single string with the extractor itself, without
-splitting or coreference, use `extractor.extract(text)`, which returns a
-list.
+splitting or coreference, use `extractor.extract(text)`: like the rest of
+the API it returns an iterator, so the triples arrive as they are found
+(`list(extractor.extract(text))` for all of them).
 
 ### Extract and link
 
@@ -301,12 +354,14 @@ see names instead of pronouns. See [Coreference resolvers](#coreference-resolver
 `construct` is the complete pipeline:
 
 1. the coreferences of the text are resolved, if a resolver is configured;
-2. the text is split into paragraphs (blank lines) and sentences;
-3. triples are extracted from every sentence, in batches for the
-   extractors that support them;
+2. the text is split into paragraphs (blank lines) and, for sentence-based
+   extractors, sentences;
+3. triples are extracted from every unit (sentence or paragraph, see
+   [Extract triples](#extract-triples)), in batches for the extractors that
+   support them;
 4. each triple becomes three mentions: subject and object as items, the
-   predicate as a property. The sentence is the mention's `text` and its
-   paragraph the `context`;
+   predicate as a property. The unit is the mention's `text` and, for
+   sentences, the paragraph the `context`;
 5. the subject and the predicate are searched and disambiguated. Mentions
    with the same term share one search, and identical mentions are linked
    once;
@@ -348,7 +403,9 @@ skipped. The default LLM extraction prompt asks the model to write
 `construct` is lazy and concurrent. Statements are yielded in text order,
 each as soon as its triple is resolved, while the rest of the document is
 processed in the background (at most `max_concurrency` extraction, search
-and disambiguation calls at a time, earlier sentences first). Stopping the
+and disambiguation calls at a time, earlier units first). Nothing waits for
+the whole text or for the whole batch: the triples of a unit are searched
+and disambiguated while the following units are still being extracted. Stopping the
 iteration cancels the pending work, and repeated statements are yielded
 once.
 
@@ -363,10 +420,10 @@ work in Jupyter, and each has an async twin (`a…`, used with `async for`).
 | Iterator | Yields | Processes |
 |----------|--------|-----------|
 | `construct(text)` | KIF `Statement`s | resolve → split → extract → link |
-| `extract(text)` | `Triple`s, sentence by sentence | resolve → split → extract |
+| `extract(text)` | `Triple`s, unit by unit | resolve → split → extract |
 | `extract_and_link(text, limit=10)` | `(triple, (subject_links, predicate_links, object_links))` | resolve → split → extract → link |
 | `link_many(mentions, limit=10)` | `(mention, links)` | search + disambiguate many mentions |
-| `extractor.iter_extract_batch(texts)` | the triples of each text | extract a stream of texts |
+| `extractor.iter_extract_batch(texts)` | the list of triples of each text | extract a stream of texts |
 | `resolver.iter_resolve(texts)` | each resolved text | resolve a stream of texts |
 
 ```python
@@ -403,7 +460,7 @@ work inside Jupyter.
 | `for x in kbel.extract_and_link(text)` | `async for x in kbel.aextract_and_link(text)` |
 | `for m, links in kbel.link_many(mentions)` | `async for m, links in kbel.alink_many(mentions)` |
 | `for s in kbel.construct(text)` | `async for s in kbel.aconstruct(text)` |
-| `extractor.extract(text)` / `extract_batch(texts)` | `await extractor.aextract(text)` / `aextract_batch(texts)` |
+| `for t in extractor.extract(text)` / `extract_batch(texts)` | `async for t in extractor.aextract(text)` / `aextract_batch(texts)` |
 | `disambiguator.disambiguate(mention, candidates)` | `await disambiguator.adisambiguate(mention, candidates)` |
 
 ```python
@@ -480,6 +537,8 @@ approaches.
 | Name | Approach | Extra |
 |------|----------|-------|
 | `fastcoref` | [F-COREF](https://github.com/shon-otmazgin/fastcoref) (*F-COREF: Fast, Accurate and Easy to Use Coreference Resolution*, AACL 2022); `model_name='lingmess'` selects the more accurate LingMess | `coreference` |
+| `spacy` | [spaCy](https://spacy.io/api/coref)'s experimental coreference component (`spacy-experimental`) with the pretrained transformer pipeline `en_coreference_web_trf`; English | none: it runs in its own environment, created on first use |
+| `maverick` | [Maverick](https://github.com/SapienzaNLP/maverick-coref) (ACL 2024), a compact neural model; English; CC BY-NC 4.0 (non-commercial) | none: it runs in its own environment, created on first use |
 
 ```python
 from kbel import CoreferenceResolver
@@ -491,6 +550,46 @@ list(resolver.iter_resolve(texts))        # many texts, lazily
 await resolver.aresolve(text)
 kbel.coreference = resolver
 ```
+
+**`spacy`.** spaCy has no coreference in its core: the component
+(`CoreferenceResolver` plus `SpanResolver`) lives in the `spacy-experimental`
+package, and its English model `en_coreference_web_trf` is not on PyPI (it
+is a wheel in the `spacy-experimental` releases). Both need spaCy 3.7 or
+older, which does not install on recent Pythons, so, like ReLiK, the
+resolver runs in its own Python 3.10 / 3.11 interpreter: `~/.kbel/spacy-coref-venv`,
+created on first use (about 1 GB; needs a Python 3.10 or 3.11 on the system),
+or the one given by `python=` or `KBEL_SPACY_COREF_PYTHON`.
+
+```python
+CoreferenceResolver('spacy')                              # first use creates the environment
+CoreferenceResolver('spacy', python='/path/to/python')    # an interpreter that has the model
+```
+
+Options: `model`, `python`, `prefix` (key prefix of the cluster span groups in
+`doc.spans`), `gpu`, `auto_install`, `request_timeout`, `worker` (a shared
+`SpacyCorefWorker`) and the substitution options below.
+
+**`maverick`.** [Maverick](https://github.com/SapienzaNLP/maverick-coref)
+(*Maverick: Efficient and Accurate Coreference Resolution Defying Recent
+Trends*, ACL 2024) is a compact neural model. `maverick-coref` pins old
+versions of protobuf, nltk and sentencepiece, so it also runs in its own
+Python 3.10 / 3.11 interpreter: `~/.kbel/maverick-venv`, created on first use
+(about 2 GB, plus the checkpoint from the Hugging Face Hub), or the one given
+by `python=` or `KBEL_MAVERICK_PYTHON`. Its code and checkpoints are CC BY-NC
+4.0 (non-commercial).
+
+```python
+CoreferenceResolver('maverick')                                   # OntoNotes model (news)
+CoreferenceResolver('maverick', model='sapienzanlp/maverick-mes-preco')      # general text
+CoreferenceResolver('maverick', model='sapienzanlp/maverick-mes-litbank')    # literary text
+```
+
+Options: `model` (a Hugging Face id or a checkpoint path), `python`, `device`
+(`auto`: CUDA if available, else CPU), `auto_install`, `request_timeout`,
+`worker` (a shared `MaverickWorker`) and the substitution options below. The
+checkpoints are pickles of OmegaConf objects, which recent torch refuses to
+load by default; the worker allows exactly those classes, nothing more. On a
+CPU the model is cast to float32 (it is shipped partly in half precision).
 
 The substitution is shared by all resolvers that return clusters:
 
@@ -524,6 +623,146 @@ class MyCoref(CoreferenceResolver, strategy_name='my-coref'):
 or override `_resolve_batch(texts)` to return the rewritten texts directly
 (for instance, ask an LLM to rewrite them).
 
+### Complete solutions (constructors)
+
+Some knowledge graph construction solutions do not go through the stages of
+KBEL (extract, search, disambiguate): they take a text and produce the
+statements themselves. A **constructor** plugin wraps one of them behind
+`construct`, so it can be used and evaluated like the pipeline:
+
+```python
+from kbel import KBEL
+
+kbel = KBEL('my-solution')                       # no knowledge base needed
+for statement in kbel.construct(text):           # an iterator of KIF statements
+    print(statement)
+
+async for statement in kbel.aconstruct(text):    # and its async twin
+    ...
+```
+
+A constructor is chosen by name like any plugin: `KBEL('my-solution')`,
+`KBEL(constructor='my-solution')`, `KBEL(Constructor('my-solution', option=1))`
+or `kbel.constructor = 'my-solution'`. (A name that is also a knowledge
+base, such as `wikidata`, is read as the knowledge base.) With a
+constructor set, `construct` and `aconstruct` return what it produces;
+`extract`, `link` and the other methods still use the instance's own
+stages if they are configured.
+
+#### `llm`: an LLM builds the statements by itself
+
+KBEL ships one constructor, `llm`: a LangChain chat model reads the text and
+writes the statements in the vocabulary of a knowledge base (Wikidata,
+DBpedia, ...) **from its own knowledge**. There is no candidate search and
+no disambiguation: one prompt per paragraph and nothing else, so it is the
+cheapest way to get statements, and as accurate as the model's memory of
+the vocabulary's identifiers.
+
+```python
+from langchain_openai import ChatOpenAI
+from kbel import KBEL, Constructor
+
+constructor = Constructor('llm', model=ChatOpenAI(model='gpt-4o'), vocabulary='Wikidata')
+kbel = KBEL(constructor=constructor)                  # no knowledge base needed
+
+for statement in kbel.construct('Marie Curie was born in Warsaw on 7 November 1867.'):
+    print(statement)
+# Statement(Item(.../Q7186), ValueSnak(Property(.../P19), Item(.../Q270)))
+# Statement(Item(.../Q7186), ValueSnak(Property(.../P569), Time(1867-11-07)))
+
+constructor = Constructor('llm', model=chat_model, vocabulary='DBpedia')   # DBpedia IRIs instead
+```
+
+Without a ready model, give `model_name`, `model_provider` (`openai`,
+`ollama` or `ibm`), `model_endpoint`, `model_apikey` and `model_params`, as
+for the `llm` extractor. The `wikidata` and `dbpedia` vocabularies are
+known (the prompt shows how their IRIs look); for another one give its name
+and describe its IRIs in `instructions`. If the `KBEL` has a knowledge
+base, its search plugin's name is the default vocabulary
+(`wikidata-vdb` is Wikidata), but the base is not queried.
+
+The answer is parsed with LangChain's `PydanticOutputParser`, with a
+schema that mirrors KIF's `Statement`: a `subject` and a `property` (full
+IRIs) and either a `value` (of type `item`, `iri`, `string`, `text`,
+`external_id`, `time` or `quantity`, with `language` for texts and `unit`
+for quantities), a `some_value` or a `no_value` snak. `constructor.chain()`
+returns the `prompt | model | parser` chain, and the schema classes
+(`StatementList`, `StatementSpec`, `ValueSpec`) are in
+`kbel.constructors.llm`. Answers that are not valid statements (a
+malformed IRI, an unreadable date or number, a missing value) are dropped.
+Paragraphs are processed concurrently and each one's statements are
+yielded, in order, as soon as it is done.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `model` | | A LangChain chat model (or the `model_*` options). |
+| `vocabulary` | the search plugin's name | `'wikidata'`, `'dbpedia'` or the name of another vocabulary. Required without a knowledge base. |
+| `iri_prefixes` | | Statements whose entities or properties have other IRIs are dropped (e.g. `['http://www.wikidata.org/']`). |
+| `unit`, `max_unit_words` | `'paragraph'`, `250` | What is processed at a time; long paragraphs are cut between sentences. |
+| `max_concurrency` | `8` | Paragraphs processed at once. |
+| `instructions` | | Extra guidance for the prompt (domain, relations of interest, IRI conventions). |
+
+Because nothing checks the identifiers against the base, a model can
+produce an IRI that does not exist; `iri_prefixes` only guards its shape.
+When that matters, prefer the pipeline (extraction + search +
+disambiguation), whose statements are always made of entities the base
+returned. Evaluate it with `--constructor llm` (the `--llm-*` options
+choose the model).
+
+To add your own solution, subclass `Constructor` and implement **one** of:
+
+```python
+from kbel import Constructor
+from kif_lib import Item, Property, Statement, ValueSnak
+
+class MySolution(Constructor, strategy_name='my-solution'):
+    def __init__(self, strategy_name, endpoint='http://localhost:8000', **options):
+        super().__init__()
+        self.endpoint = endpoint
+
+    def _construct(self, text, language=None):          # a sync generator ...
+        for s, p, o in my_library.build_graph(text, self.endpoint):
+            yield Statement(Item(s), ValueSnak(Property(p), Item(o)))
+
+    async def _aconstruct(self, text, language=None):   # ... or an async generator
+        async for s, p, o in my_client.stream(text):
+            yield Statement(Item(s), ValueSnak(Property(p), Item(o)))
+```
+
+- `_construct` is consumed lazily: `construct` iterates it in the caller's
+  thread and `aconstruct` pulls it from a worker thread, so the event loop
+  is never blocked. Yield statements as soon as you have them: callers
+  receive them as they are produced and can stop early.
+- Statements are KIF statements: the value can be an item, a property or a
+  literal (`Time`, `Quantity`, `String`, …), and the snak a `ValueSnak`,
+  `SomeValueSnak` or `NoValueSnak`.
+- `self.kbel` is the `KBEL` it is attached to, so a hybrid solution can
+  reuse the instance's knowledge base, extractor or disambiguator
+  (`self.kbel.link(mention)`, `self.kbel.extract(text)`).
+- Plugins from your own package are available once the module is imported
+  (`--plugin my_package.my_solution` in the evaluation scripts). Solutions
+  shipped with KBEL are listed in `Constructor.builtin` and imported on
+  first use.
+- **Hybrid solutions.** A solution that extracts triples itself but leaves
+  the alignment to KBEL can call `self.kbel.aconstruct_with(text, extract)`,
+  where `extract(texts)` returns the triples of each text (one paragraph at
+  a time, or sentences with `unit='sentence'`). The instance's knowledge
+  base and disambiguator link them into statements exactly as `construct`
+  does: datatypes, literals, some-value and no-value snaks.
+
+Evaluate it like any configuration, with the same metrics, safety and
+output:
+
+```bash
+python scripts/evaluate_docred.py run --limit 50 --plugin my_package.my_solution \
+    --constructor my-solution -X endpoint=http://localhost:8000
+```
+
+A solution that is a single step has no per-stage traces (only the total
+time); a hybrid one also records its extraction, search and disambiguation
+calls, and the error diagnosis of its triples. `--kb` and `--disambiguator`
+apply to hybrid solutions.
+
 ### Triple extractors
 
 | Name | Approach | Predicates | Extra |
@@ -535,6 +774,7 @@ or override `_resolve_batch(texts)` to return the rewritten texts directly
 | `kggen` | [KGGen](https://github.com/stair-lab/kg-gen): an LLM finds the entities, then the relations among them | free text | `kggen` |
 | `kggen-cluster` | KGGen + clustering of equivalent entities | free text | `kggen` |
 | `llm` | A prompted LLM | Wikidata property labels when one fits, else free text | `llm` |
+| `wikontic` | [Wikontic](https://github.com/screemix/Wikontic): LLM extraction refined against a Wikidata ontology (structured, default) or without it | Wikidata property labels (structured) | Wikontic |
 
 <details>
 <summary><b><code>mrebel</code></b>: 18 languages, runs locally</summary>
@@ -595,7 +835,7 @@ entity index is large (about 8 GB, loaded in memory).
 
 ```python
 with TripleExtractor('openie', resolve_coref=True) as extractor:
-    extractor.extract('Alan Turing was born in London. He studied at Cambridge.')
+    triples = list(extractor.extract('Alan Turing was born in London. He studied at Cambridge.'))
 ```
 
 Needs only Java. A running CoreNLP server is reused; otherwise CoreNLP is
@@ -641,14 +881,80 @@ over-merge them.
 
 ```python
 extractor = TripleExtractor('llm', model=chat_model)
-extractor.extract(text)
-extractor.extract(text, prompt='Extract only family relations. Answer with a JSON list of '
-                               '{"subject": ..., "predicate": ..., "object": ...}.')
+list(extractor.extract(text))
+list(extractor.extract(text, prompt='Extract only family relations. Answer with a JSON list of '
+                                    '{"subject": ..., "predicate": ..., "object": ...}.'))
 ```
 
 The default prompt asks for Wikidata property labels as predicates. A custom
 `prompt` replaces it; the answer can be one `subject: … | predicate: … |
 object: …` per line, or a JSON list.
+</details>
+
+<details>
+<summary><b><code>wikontic</code></b>: LLM extraction refined against the Wikidata ontology</summary>
+
+```python
+extractor = TripleExtractor('wikontic')                     # structured (default): needs OPENROUTER_API_KEY / LLM_API_KEY
+extractor = TripleExtractor('wikontic', structured=False)   # dynamic mode, no ontology
+
+kbel = KBEL('wikidata', disambiguator='sim', extractor='wikontic')   # in the construction pipeline
+list(extractor.extract(text))   # [Triple('Steven Paul Jobs', 'date of birth', 'February 24, 1955'), ...]
+extractor.extract_raw(text)   # the model's answer before any refinement: types and qualifiers too
+```
+
+[Wikontic](https://github.com/screemix/Wikontic) (EACL 2026) extracts
+triplets with an LLM and refines them. In the **structured** mode (the
+default) entity types and relations are matched to Wikidata classes and
+properties, entity names are consolidated, and only the triplets that
+satisfy the property constraints are kept: relations come out as Wikidata
+property labels (*date of birth*). With `structured=False` (the *dynamic*
+mode) there is no ontology: names and relations are only aligned with
+those already extracted for the sample. Question answering is not used.
+
+The triples are names, so KBEL's search and disambiguation link them as
+with any extractor. Sentences are extracted in groups of `batch_size`; the
+sentences of a group are one Wikontic sample and share entity names.
+Each text costs several LLM calls, so it is slow. In the structured mode
+`workers` (default 8) runs Wikontic's **parallel pipeline**: the types and
+relations of all the triplets of a text are refined concurrently, and so are
+the entity names in groups that can never merge with each other; the
+`batch_size` groups of a document are processed concurrently too.
+`workers=1` is the sequential pipeline. The gain is moderate with the
+default in-memory Qdrant, whose property retrieval (about 1 s per triplet) is
+serialized: a Qdrant server or MongoDB Atlas is faster. Qualifiers are not
+returned as triples.
+
+The structured mode embeds the ontology with `facebook/contriever` when the
+extractor is created, which takes a few minutes on a CPU. With the default
+in-memory Qdrant that happens once per process; for repeated use give a
+persistent database (`backend='mongodb'` or a Qdrant server in
+`qdrant_url`) and `reuse_ontology=True`, or a ready `ontology_db`.
+
+| Option | Default | |
+|--------|---------|---|
+| `structured` | `True` | Wikidata ontology, or the dynamic mode. |
+| `model`, `api_key`, `base_url`, `proxy` | `openai/gpt-4o-mini`, env, OpenRouter | OpenAI-compatible LLM. The key is read from `OPENROUTER_API_KEY`, `LLM_API_KEY`, `OPENROUTER_KEY`, `KEY` or `OPENAI_API_KEY`. |
+| `language` | `en` | `en` or `ru`: Wikontic's prompts and ontology. |
+| `batch_size` | `2` | Units (paragraphs) per Wikontic sample; samples run concurrently, so smaller is faster and larger shares entity names across more sentences. |
+| `workers` | `8` | Threads of Wikontic's parallel pipeline (structured mode); `1` is the sequential one. |
+| `backend`, `qdrant_url`, `mongo_uri` | `qdrant`, `:memory:` | Vector database. |
+| `reuse_ontology` | `False` | Keep an ontology database that already exists. |
+| `mappings_dir` | Wikontic's, or `WIKONTIC_MAPPINGS_DIR` | Its ontology mapping files, only if the installed Wikontic lacks them. |
+| `unidecode` | `False` | Transliterate names to ASCII (Wikontic's default for English); off so names keep their accents and match the knowledge base. |
+| `include_ontology_filtered` | `False` | Also return the triplets that violate the ontology (structured). |
+| `ontology_db`, `triplets_db`, `extractor`, `inference` | — | Ready Wikontic objects. |
+
+The `pip install "kbel[wikontic]"` extra installs Wikontic from a fork
+(`marcelomachado/Wikontic`, branch `main`) that includes the ontology
+mappings and the Russian prompts in the package. The PyPI release is
+outdated, and the upstream package misses those files, which makes the
+ontology creation fail with *Ontology mappings directory not found*.
+
+To try Wikontic on its own, without KBEL, run
+[`examples/wikontic.ipynb`](./examples/wikontic.ipynb): it follows
+Wikontic's tutorial and checks the installation, the API key and the
+ontology mappings.
 </details>
 
 ### Using LLMs
@@ -728,8 +1034,12 @@ class IsA(TripleExtractor, strategy_name='is-a'):
 
     def _extract(self, text, prompt=None):
         subject, _, rest = text.partition(' is a ')
-        return [Triple(subject.strip(), 'instance of', rest.strip(' .'))] if rest else []
+        if rest:
+            yield Triple(subject.strip(), 'instance of', rest.strip(' .'))
 ```
+
+`_extract` returns the triples of one text as a list or, better, an
+iterator (a generator `yield`s each triple as soon as it is found).
 
 The async versions work out of the box: they run `_extract` and
 `_disambiguate` in worker threads, so these must be thread-safe (guard
@@ -737,8 +1047,11 @@ shared state, such as a tokenizer, with a lock). Two optional hooks make a
 plugin faster:
 
 - **Batching.** An extractor that handles several texts at once more
-  efficiently overrides `_extract_batch(texts)` and sets `batch_size`;
-  `construct` then sends it that many sentences per call.
+  efficiently overrides `_extract_batch(texts)` (a generator that yields the
+  triples of each text, in order) and sets `batch_size`; `construct` then
+  sends it that many units per call. A plugin chooses what a unit is with
+  the class attributes `unit` (`'sentence'`, the default, or `'paragraph'`)
+  and `max_unit_words`.
 - **Native async.** A plugin with an async backend overrides `_aextract` or
   `_adisambiguate`:
 
@@ -748,11 +1061,13 @@ class Remote(TripleExtractor, strategy_name='remote'):
         super().__init__()
 
     def _extract(self, text, prompt=None):
-        return [Triple(**t) for t in httpx.post(URL, json={'text': text}).json()]
+        for t in httpx.post(URL, json={'text': text}).json():
+            yield Triple(**t)
 
     async def _aextract(self, text, prompt=None):
         async with httpx.AsyncClient() as client:
-            return [Triple(**t) for t in (await client.post(URL, json={'text': text})).json()]
+            for t in (await client.post(URL, json={'text': text})).json():
+                yield Triple(**t)
 ```
 
 New knowledge bases are KIF `Search` plugins; see
@@ -895,6 +1210,7 @@ make evaluate-docred ARGS="--limit 10 --extractor relik"     # DocRED
 src/kbel/
   core/            KBEL, Mention, Candidate, Triple, results, text splitting
   search/          wikidata-vdb search
+  constructors/    base class of complete solutions
   coreference/     fastcoref
   disambiguators/  naive, sim, llm
   extractors/      openie, mrebel, relik, kggen, llm
@@ -926,7 +1242,7 @@ tests/
 
 KBEL is released under the [Apache-2.0 license](./LICENSE).
 
-Third-party components keep their own licenses: the mREBEL model weights
+Third-party components keep their own licenses: Wikontic is MIT, the mREBEL model weights
 (Babelscape) and ReLiK (SapienzaNLP) are CC BY-NC-SA 4.0, non-commercial;
 Stanford CoreNLP, run as a separate process by the `openie` extractor, is
 GPL-3.0.

@@ -4,6 +4,7 @@
 import logging
 import re
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any, Optional
 
 from kbel.core.triple import Triple
@@ -148,7 +149,7 @@ class OpenIETripleExtractor(TripleExtractor, strategy_name='openie'):
         self.close()
 
 
-    def _extract(self, text: str, prompt: Any = None) -> list[Triple]:
+    def _extract(self, text: str, prompt: Any = None) -> Iterator[Triple]:
         """Extracts triples from a text using Stanford OpenIE.
 
         Args:
@@ -165,7 +166,7 @@ class OpenIETripleExtractor(TripleExtractor, strategy_name='openie'):
         triples = self._parse(data)
         if self._remove_subsumed:
             triples = self._drop_subsumed(triples)
-        return triples
+        yield from triples
 
     def _preprocess(self, text: str) -> str:
         if self._remove_citations:

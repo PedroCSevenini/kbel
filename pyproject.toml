@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kbel"
 version = "0.1.0"
-description = "A framework for knowledge base entity linking."
+description = "A framework for knowledge graph construction from text: coreference resolution, triple extraction, entity linking and disambiguation."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 
@@ -16,6 +16,9 @@ authors = [
 license = "Apache-2.0"
 
 keywords = [
+    "knowledge-graph-construction",
+    "coreference-resolution",
+    "triple-extraction",
     "entity-linking",
     "knowledge-graph",
     "wikidata",
@@ -48,9 +51,9 @@ similarity = [
 ]
 
 llm = [
-    "langchain>=0.3,<0.4",
-    "langchain-openai>=0.3,<0.4",
-    "langchain-ollama>=0.3,<0.4",
+    "langchain>=0.3,<2",
+    "langchain-openai>=0.3,<2",
+    "langchain-ollama>=0.3,<2",
 ]
 
 pdf = [
@@ -74,6 +77,7 @@ openie = []
 relik = []
 kggen = ["kg-gen>=0.4"]
 coreference = ["fastcoref>=2.1.6", "spacy>=3.7"]
+wikontic = ["wikontic @ git+https://github.com/marcelomachado/Wikontic.git@main"]
 evaluation = ["pandas", "matplotlib", "jupyter"]
 
 mrebel = [

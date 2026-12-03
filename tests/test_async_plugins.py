@@ -214,6 +214,10 @@ def test_llm_disambiguator_requires_text():
 
 
 # -- LLM extractor -----------------------------------------------------------------
+async def acollect(iterator):
+    return [item async for item in iterator]
+
+
 
 def test_llm_extractor_sync_and_async_agree():
     model = ScriptedChatModel(reply=TRIPLES_REPLY)
@@ -221,14 +225,14 @@ def test_llm_extractor_sync_and_async_agree():
 
     expected = [Triple('Python', 'created by', 'Guido van Rossum'),
                 Triple('Python', 'instance of', 'programming language')]
-    assert e.extract('Python was created by Guido van Rossum.') == expected
-    assert asyncio.run(e.aextract('Python was created by Guido van Rossum.')) == expected
+    assert list(e.extract('Python was created by Guido van Rossum.')) == expected
+    assert asyncio.run(acollect(e.aextract('Python was created by Guido van Rossum.'))) == expected
 
 
 def test_llm_extractor_async_is_native():
     model = ScriptedChatModel(reply=TRIPLES_REPLY, async_only=True)
-    triples = asyncio.run(TripleExtractor('llm', model=model).aextract(
-        'Python was created by Guido van Rossum.', prompt='Custom system prompt.'))
+    triples = asyncio.run(acollect(TripleExtractor('llm', model=model).aextract(
+        'Python was created by Guido van Rossum.', prompt='Custom system prompt.')))
     assert len(triples) == 2
     assert model.sync_calls == 0
 
@@ -238,7 +242,7 @@ def test_llm_extractor_custom_prompt_may_contain_braces_and_ask_for_json():
     model = ScriptedChatModel(reply=reply)
     prompt = 'Answer with JSON: [{"subject": "...", "predicate": "...", "object": "..."}]'
     extractor = TripleExtractor('llm', model=model)
-    assert extractor.extract('Python {was} created by Guido.', prompt=prompt) == [
+    assert list(extractor.extract('Python {was} created by Guido.', prompt=prompt)) == [
         Triple('Python', 'created by', 'Guido')]
     assert 'Text: "Python {was} created by Guido."' in model.prompts[0]
 
@@ -249,7 +253,7 @@ def test_llm_extractor_ignores_bullets_and_incomplete_lines():
              'subject: H | predicate: i | object:\n'
              'Here are the triples')
     extractor = TripleExtractor('llm', model=ScriptedChatModel(reply=reply))
-    assert extractor.extract('Some text.') == [Triple('A', 'b', 'C'), Triple('D', 'e: f', 'G')]
+    assert list(extractor.extract('Some text.')) == [Triple('A', 'b', 'C'), Triple('D', 'e: f', 'G')]
 
 
 def test_default_extraction_prompt_does_not_force_person_properties():

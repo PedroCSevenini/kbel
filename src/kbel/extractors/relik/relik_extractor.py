@@ -3,6 +3,7 @@
 
 import logging
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 from kbel.core.triple import Triple
@@ -118,13 +119,15 @@ class ReLiKTripleExtractor(TripleExtractor, strategy_name='relik'):
                 triples.setdefault((subject, predicate, obj), Triple(subject, predicate, obj))
         return list(triples.values())
 
-    def _extract(self, text: str, prompt: Any = None) -> list[Triple]:
-        return self._extract_batch([text], prompt)[0]
+    def _extract(self, text: str, prompt: Any = None) -> Iterator[Triple]:
+        [triples] = self._extract_batch([text], prompt)
+        return iter(triples)
 
-    def _extract_batch(self, texts: list[str], prompt: Any = None) -> list[list[Triple]]:
+    def _extract_batch(self, texts: list[str], prompt: Any = None) -> Iterator[list[Triple]]:
         if prompt is not None:
             LOG.debug('`prompt` has no effect in the ReLiK extractors.')
-        return [self._triples(output) for output in self.annotate(texts)]
+        for output in self.annotate(texts):
+            yield self._triples(output)
 
     def close(self) -> None:
         self._worker.close()

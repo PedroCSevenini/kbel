@@ -30,7 +30,7 @@ def fake_extractor(batch_size=2, beams=2):
 def test_batches_group_texts_by_length_and_keep_order():
     e = fake_extractor()
     texts = ['Bbbbbbbbbb.', 'A.', 'Cccccc.']
-    result = e.extract_batch(texts)
+    result = list(e.extract_batch(texts))
     assert e.calls == [['A.', 'Cccccc.'], ['Bbbbbbbbbb.']]
     assert [r[0].subject for r in result] == ['Bbbbbbbbbb', 'A', 'Cccccc']
     assert result[1] == [Triple('A', 'rel0', 'x'), Triple('A', 'rel1', 'x')]
@@ -38,7 +38,7 @@ def test_batches_group_texts_by_length_and_keep_order():
 
 def test_extract_splits_sentences_and_dedupes():
     e = fake_extractor(beams=1)
-    triples = e.extract('Ada met Bob. Ada met Bob. Carl ran.')
+    triples = list(e.extract('Ada met Bob. Ada met Bob. Carl ran.'))
     assert e.calls == [['Carl ran.', 'Ada met Bob.'], ['Ada met Bob.']]
     assert triples == [Triple('Ada met Bob', 'rel0', 'x'), Triple('Carl ran', 'rel0', 'x')]
 

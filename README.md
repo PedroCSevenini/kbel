@@ -1017,18 +1017,19 @@ docker compose up --build    # http://localhost:8000/docs
 
 | Route | |
 |-------|---|
-| `GET /extractors`, `/disambiguators`, `/coreference-resolvers`, `/knowledge-bases` | The components available, with the extra each one needs and whether it is installed. |
+| `GET /extractors`, `/disambiguators`, `/coreference-resolvers`, `/knowledge-bases`, `/constructors` | The components available, with the extra each one needs and whether it is installed. |
 | `GET /<kind>/<name>` | The options of a component (from its constructor). |
-| `POST /pipelines` | Configure a pipeline (knowledge base, disambiguator, extractor, coreference resolver); its models are loaded once. Also `GET /pipelines`, `GET` and `DELETE /pipelines/<id>`. |
-| `POST /extract` | Text → triples. |
-| `POST /construct` | Text → KIF statements, as JSON or, with `?format=turtle` / `ntriples`, RDF. |
+| `POST /pipelines` | Configure a pipeline (knowledge base, disambiguator, extractor, coreference resolver, or a constructor); its models are loaded once. Also `GET /pipelines`, `GET` and `DELETE /pipelines/<id>`. |
+| `POST /extract` | Text → triples, by sentence or paragraph (`unit`). |
+| `POST /construct` | Text → KIF statements, as JSON or, with `?format=turtle` / `ntriples`, RDF. With a constructor in the pipeline, the constructor builds them. |
 | `POST /coreference` | Text → text with its coreferences resolved. |
 | `POST /search` | Term → candidates of the knowledge base. |
 | `POST /link` | Mentions → ranked entities (disambiguation). |
 
 The steps take `pipeline_id`, or the configuration itself as `pipeline`, or
 neither (the server default: `wikidata` and `naive`). `/extract`,
-`/construct` and `/link` stream NDJSON with `?stream=true`.
+`/construct` and `/link` stream NDJSON with `?stream=true`. The Swagger page
+lists ready-to-run bodies for each route (menu *Examples*).
 
 ```bash
 curl -X POST localhost:8000/pipelines -H 'Content-Type: application/json' -d '{
@@ -1061,8 +1062,9 @@ room.
 The Docker image installs the extras of the `KBEL_EXTRAS` build argument
 (default `api,llm`); `INSTALL_JAVA=true` adds Java for `openie`, and
 `PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu` keeps PyTorch
-CPU-only. Downloaded models are kept in the `kbel-data` volume. ReLiK needs a
-Python 3.10 or 3.11 interpreter, which the image does not include.
+CPU-only. Downloaded models are kept in the `kbel-data` volume. ReLiK and the
+`spacy` and `maverick` coreference resolvers need a Python 3.10 or 3.11
+interpreter, which the image does not include.
 
 ## Data model
 

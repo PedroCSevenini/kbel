@@ -4,10 +4,11 @@
 """Routes that run the steps of KBEL on a text or on mentions."""
 
 import contextlib
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Body, Query, Request, Response
 
+from kbel.api import examples
 from kbel.api.dependencies import get_store, resolve_pipeline, stream_ndjson
 from kbel.api.errors import APIError, InvalidRequestError
 from kbel.api.schemas import (
@@ -38,11 +39,19 @@ STREAM = Query(False, description='Stream the results as NDJSON (one JSON object
                                   'as soon as each one is ready.')
 NDJSON = {'application/x-ndjson': {'schema': {'type': 'string'}}}
 
+# Request bodies, with the examples offered by the docs (see kbel.api.examples).
+ExtractBody = Annotated[ExtractRequest, Body(openapi_examples=examples.EXTRACT)]
+ConstructBody = Annotated[ConstructRequest, Body(openapi_examples=examples.CONSTRUCT)]
+CoreferenceBody = Annotated[CoreferenceRequest, Body(openapi_examples=examples.COREFERENCE)]
+SearchBody = Annotated[SearchRequest, Body(openapi_examples=examples.SEARCH)]
+LinkBody = Annotated[LinkRequest, Body(openapi_examples=examples.LINK)]
+
 
 @router.post('/extract', response_model=ExtractResponse, summary='Extract triples from a text',
              responses={200: {'content': NDJSON}})
-async def extract(body: ExtractRequest, request: Request, stream: bool = STREAM):
-    """Splits the text into sentences and extracts their triples, in text order.
+async def extract(body: ExtractBody, request: Request, stream: bool = STREAM):
+    """Splits the text into units (sentences or paragraphs, see `unit`) and
+    extracts their triples, in text order.
 
     Coreferences are resolved first if the pipeline has a resolver. Needs a
     pipeline with an extractor.
@@ -62,7 +71,7 @@ async def extract(body: ExtractRequest, request: Request, stream: bool = STREAM)
              responses={200: {'content': {**NDJSON, **{t: {'schema': {'type': 'string'}}
                                                        for t in RDF_MEDIA_TYPES.values()}}}})
 async def construct(
-    body: ConstructRequest,
+    body: ConstructBody,
     request: Request,
     format: Literal['json', 'turtle', 'ntriples'] = Query(
         'json', description='"turtle" or "ntriples" answer with the statements in RDF '
@@ -73,7 +82,8 @@ async def construct(
     part of each triple, and one KIF statement per resolved triple.
 
     Triples with a part that cannot be linked are left out. Needs a pipeline
-    with an extractor and a disambiguator.
+    with an extractor and a disambiguator, or with a constructor, which then
+    builds the statements by itself.
     """
     if stream and format != 'json':
         raise InvalidRequestError('Streaming is only available with format=json.')
@@ -99,7 +109,7 @@ async def construct(
 
 @router.post('/coreference', response_model=CoreferenceResponse,
              summary='Resolve the coreferences of a text')
-async def coreference(body: CoreferenceRequest, request: Request) -> dict:
+async def coreference(body: CoreferenceBody, request: Request) -> dict:
     """The text with its references made explicit (*She* → *Marie Curie*).
     Needs a pipeline with a coreference resolver."""
     store = get_store(request)
@@ -112,7 +122,7 @@ async def coreference(body: CoreferenceRequest, request: Request) -> dict:
 
 @router.post('/search', response_model=SearchResponse,
              summary='Search candidates in the knowledge base')
-async def search(body: SearchRequest, request: Request) -> dict:
+async def search(body: SearchBody, request: Request) -> dict:
     """The entities of the pipeline's knowledge base that match a term, in the
     order of the search (no disambiguation)."""
     store = get_store(request)
@@ -126,7 +136,7 @@ async def search(body: SearchRequest, request: Request) -> dict:
 @router.post('/link', response_model=LinkResponse,
              summary='Link mentions to knowledge-base entities (disambiguation)',
              responses={200: {'content': NDJSON}})
-async def link(body: LinkRequest, request: Request, stream: bool = STREAM):
+async def link(body: LinkBody, request: Request, stream: bool = STREAM):
     """Searches the candidates of each mention and ranks them with the
     pipeline's disambiguator, using the sentence and context of the mention."""
     store = get_store(request)

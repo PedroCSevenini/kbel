@@ -25,6 +25,7 @@ from kbel.api.errors import (
     NotFoundError,
 )
 from kbel.api.schemas import Component, PipelineConfig
+from kbel.constructors import Constructor
 from kbel.core.kbel import KBEL
 from kbel.coreference import CoreferenceResolver
 from kbel.disambiguators import Disambiguator
@@ -134,12 +135,16 @@ def build_kbel(config: PipelineConfig) -> KBEL:
         parts['coreference'] = _create(
             'coreference resolver', config.coreference,
             lambda name, options: CoreferenceResolver(name, **options))
+    if config.constructor is not None:
+        parts['constructor'] = _create(
+            'constructor', config.constructor,
+            lambda name, options: Constructor(name, **options))
     return KBEL(knowledge_base, search_limit=config.search_limit, **parts)
 
 
 def close_kbel(kbel: KBEL) -> None:
     """Releases what the components hold (servers, worker processes)."""
-    for component in (kbel.extractor, kbel.coreference, kbel.disambiguator):
+    for component in (kbel.extractor, kbel.coreference, kbel.disambiguator, kbel.constructor):
         close = getattr(component, 'close', None)
         if callable(close):
             try:

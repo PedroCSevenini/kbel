@@ -16,6 +16,7 @@ _LABELS = {
     ComponentKind.DISAMBIGUATORS: 'disambiguators',
     ComponentKind.COREFERENCE_RESOLVERS: 'coreference resolvers',
     ComponentKind.KNOWLEDGE_BASES: 'knowledge bases',
+    ComponentKind.CONSTRUCTORS: 'constructors (end-to-end solutions)',
 }
 
 

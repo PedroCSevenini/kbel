@@ -17,6 +17,7 @@ from typing import Any
 from kif_lib.search import Search
 
 from kbel.api.errors import NotFoundError
+from kbel.constructors import Constructor
 from kbel.coreference import CoreferenceResolver
 from kbel.disambiguators import Disambiguator
 from kbel.extractors import TripleExtractor
@@ -29,12 +30,14 @@ class ComponentKind(str, enum.Enum):
     DISAMBIGUATORS = 'disambiguators'
     COREFERENCE_RESOLVERS = 'coreference-resolvers'
     KNOWLEDGE_BASES = 'knowledge-bases'
+    CONSTRUCTORS = 'constructors'
 
 
 _PLUGIN_BASES: dict[ComponentKind, Any] = {
     ComponentKind.EXTRACTORS: TripleExtractor,
     ComponentKind.DISAMBIGUATORS: Disambiguator,
     ComponentKind.COREFERENCE_RESOLVERS: CoreferenceResolver,
+    ComponentKind.CONSTRUCTORS: Constructor,
 }
 
 #: (kind, plugin) -> (KBEL extra, what it needs). A need is a Python module,
@@ -48,9 +51,11 @@ REQUIREMENTS: dict[tuple[ComponentKind, str], tuple[str, tuple[str, ...]]] = {
     (ComponentKind.EXTRACTORS, 'kggen'): ('kggen', ('kg_gen',)),
     (ComponentKind.EXTRACTORS, 'kggen-cluster'): ('kggen', ('kg_gen',)),
     (ComponentKind.EXTRACTORS, 'llm'): ('llm', ('langchain',)),
+    (ComponentKind.EXTRACTORS, 'wikontic'): ('wikontic', ('wikontic',)),
     (ComponentKind.DISAMBIGUATORS, 'sim'): ('similarity', ('sentence_transformers',)),
     (ComponentKind.DISAMBIGUATORS, 'llm'): ('llm', ('langchain',)),
     (ComponentKind.COREFERENCE_RESOLVERS, 'fastcoref'): ('coreference', ('fastcoref', 'spacy')),
+    (ComponentKind.CONSTRUCTORS, 'llm'): ('llm', ('langchain',)),
 }
 
 #: Constructor arguments that are never options: names, or file outputs.
@@ -62,8 +67,8 @@ _SKIPPED_SEARCH = _SKIPPED | {'limit', 'context', 'debug'}
 #: that only Python callers can pass (a loaded model, a server handle, ...).
 _PLAIN_TYPES = frozenset({
     'str', 'int', 'float', 'bool', 'None', 'NoneType', 'dict', 'list', 'tuple',
-    'Any', 'Optional', 'Union', 'Literal', 'Path', 'TTextLanguage',
-    'typing', 'pathlib', '_local',
+    'Any', 'Optional', 'Union', 'Literal', 'Path', 'TTextLanguage', 'Sequence',
+    'typing', 'pathlib', '_local', 'collections', 'abc',
 })
 _OBJECT = object()
 
@@ -176,7 +181,7 @@ def _annotation(annotation: Any) -> Any:
     if tokens - _PLAIN_TYPES:
         return _OBJECT
     choices = None if isinstance(annotation, str) else _literal_choices(annotation)
-    for prefix in ('typing.', 'pathlib._local.', 'pathlib.'):
+    for prefix in ('typing.', 'pathlib._local.', 'pathlib.', 'collections.abc.'):
         text = text.replace(prefix, '')
     return text, choices
 

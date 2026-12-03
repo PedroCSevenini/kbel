@@ -59,9 +59,14 @@ class PipelineConfig(BaseModel):
         None, description='Extracts triples from text (see GET /extractors).')
     coreference: Component | None = Field(
         None, description='Resolves coreferences first (see GET /coreference-resolvers).')
+    constructor: Component | None = Field(
+        None, description='An end-to-end solution that builds the statements of /construct '
+                          'by itself, instead of the extractor, search and disambiguator '
+                          '(see GET /constructors).')
     search_limit: int = Field(10, ge=1, le=100, description='Candidates retrieved per mention.')
 
-    @field_validator('knowledge_base', 'disambiguator', 'extractor', 'coreference', mode='before')
+    @field_validator('knowledge_base', 'disambiguator', 'extractor', 'coreference', 'constructor',
+                     mode='before')
     @classmethod
     def _by_name(cls, value: Any) -> Any:
         return {'name': value} if isinstance(value, str) else value
@@ -130,9 +135,16 @@ class PipelineSelector(BaseModel):
         return self
 
 
+Unit = Literal['sentence', 'paragraph']
+UNIT = Field(None, description='What the extractor gets at a time. Defaults to the '
+                               "extractor's own unit: sentences for models trained on "
+                               'sentences, paragraphs for LLMs (fewer calls, more context).')
+
+
 class ExtractRequest(PipelineSelector):
     text: str = Field(min_length=1, description='Input text; paragraphs are separated by blank lines.')
     prompt: str | None = Field(None, description='Prompt for LLM extractors (replaces the default).')
+    unit: Unit | None = UNIT
     max_concurrency: int = Field(8, ge=1, le=64)
 
 
@@ -141,6 +153,7 @@ class ConstructRequest(PipelineSelector):
     language: str | None = Field(None, description='Language code of the text, e.g. "en" or "pt".')
     search_limit: int | None = Field(None, ge=1, le=100,
                                      description="Defaults to the pipeline's search_limit.")
+    unit: Unit | None = UNIT
     max_concurrency: int = Field(8, ge=1, le=64)
 
 

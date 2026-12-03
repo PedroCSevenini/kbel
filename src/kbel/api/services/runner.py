@@ -58,14 +58,15 @@ async def amap(fn: Callable[[T], U], items: AsyncIterator[T]) -> AsyncIterator[U
 def extract(kbel: KBEL, request: ExtractRequest) -> AsyncIterator[Triple]:
     require(kbel, 'extractor')
     return kbel.aextract(request.text, max_concurrency=request.max_concurrency,
-                         prompt=request.prompt, graph=False)
+                         prompt=request.prompt, graph=False, unit=request.unit)
 
 
 def construct(kbel: KBEL, request: ConstructRequest) -> AsyncIterator[Statement]:
-    require(kbel, 'extractor', 'disambiguator')
+    if kbel.constructor is None:  # a constructor replaces the stages below
+        require(kbel, 'extractor', 'disambiguator')
     return kbel.aconstruct(request.text, language=request.language,
                            search_limit=request.search_limit,
-                           max_concurrency=request.max_concurrency)
+                           max_concurrency=request.max_concurrency, unit=request.unit)
 
 
 async def resolve_coreference(kbel: KBEL, request: CoreferenceRequest) -> str:

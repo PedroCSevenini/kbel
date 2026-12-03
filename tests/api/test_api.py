@@ -12,9 +12,28 @@ import pytest
 pytest.importorskip('fastapi')
 
 from fastapi.testclient import TestClient
-from kif_lib import ItemDatatype, TimeDatatype
+from kif_lib import (
+    IRI,
+    Item,
+    ItemDatatype,
+    Property,
+    Statement,
+    TimeDatatype,
+    ValueSnak,
+)
 
 from kbel.api import Settings, create_app
+from kbel.api.schemas import (
+    ConstructRequest,
+    CoreferenceRequest,
+    ExtractRequest,
+    LinkRequest,
+    PipelineConfig,
+    SearchRequest,
+)
+from kbel.api.services import catalog
+from kbel.api.services.catalog import ComponentKind
+from kbel.constructors import Constructor
 from kbel.core.candidate import Candidate
 from kbel.core.kbel import KBEL
 from kbel.core.triple import Triple
@@ -49,10 +68,12 @@ class ScriptedExtractor(TripleExtractor, strategy_name='test-api-scripted'):
         self.label = label
         self.api_key = api_key
         self.prompts: list = []
+        self.texts: list = []
         self.closed = threading.Event()
 
     def _extract(self, text, prompt=None):
         self.prompts.append(prompt)
+        self.texts.append(text)
         return list(SCRIPT.get(text, []))
 
     def close(self):
@@ -81,6 +102,18 @@ class PronounResolver(CoreferenceResolver, strategy_name='test-api-pronouns'):
 
     def _resolve_batch(self, texts):
         return [re.sub(r'\bShe\b', self.name, t) for t in texts]
+
+
+class FixedConstructor(Constructor, strategy_name='test-api-constructor'):
+    """Answers one statement per text, whatever the text says."""
+
+    def __init__(self, strategy_name, subject: str = 'Q7186'):
+        super().__init__()
+        self.subject = subject
+
+    def _construct(self, text, language=None):
+        yield Statement(Item(IRI(WD + self.subject)),
+                        ValueSnak(Property(IRI(WD + 'P19')), Item(IRI(WD + 'Q270'))))
 
 
 DEFAULT = {'knowledge_base': 'empty', 'disambiguator': 'naive', 'extractor': 'test-api-scripted'}
@@ -133,6 +166,7 @@ def test_health(client):
 def test_openapi_documents_every_route(client):
     paths = client.get('/openapi.json').json()['paths']
     for path in ('/extractors', '/disambiguators', '/coreference-resolvers', '/knowledge-bases',
+                 '/constructors',
                  '/pipelines', '/extract', '/construct', '/coreference', '/search', '/link'):
         assert path in paths
 
@@ -143,15 +177,27 @@ def test_lists_the_shipped_extractors_with_their_extra(client):
     extractors = {e['name']: e for e in client.get('/extractors').json()}
     assert set(TripleExtractor.builtin) <= set(extractors)
     assert extractors['mrebel']['extra'] == 'mrebel'
+    assert extractors['wikontic']['extra'] == 'wikontic'
     assert extractors['test-api-scripted']['description'] == (
         'Returns the scripted triples of each sentence.')
 
 
 def test_lists_disambiguators_coreference_resolvers_and_knowledge_bases(client):
     assert {'naive', 'sim', 'llm'} <= {d['name'] for d in client.get('/disambiguators').json()}
-    assert 'fastcoref' in {c['name'] for c in client.get('/coreference-resolvers').json()}
+    assert {'fastcoref', 'spacy', 'maverick'} <= {
+        c['name'] for c in client.get('/coreference-resolvers').json()}
     assert {'wikidata', 'wikidata-vdb', 'empty'} <= {
         k['name'] for k in client.get('/knowledge-bases').json()}
+
+
+def test_lists_the_constructors_and_their_options(client):
+    constructors = {c['name']: c for c in client.get('/constructors').json()}
+    assert set(Constructor.builtin) <= set(constructors)
+    assert constructors['llm']['extra'] == 'llm'
+    params = {p['name']: p for p in client.get('/constructors/llm').json()['parameters']}
+    assert {'model_name', 'vocabulary', 'instructions', 'unit'} <= set(params)
+    assert params['iri_prefixes']['type'] == 'Sequence[str] | None'  # a list in JSON
+    assert 'model' not in params                                     # a Python object
 
 
 def test_component_options_come_from_the_constructor(client):
@@ -411,3 +457,79 @@ def test_link_streams_ndjson(client, searches):
 
 def test_link_needs_mentions(client):
     assert client.post('/link', json={'mentions': []}).status_code == 422
+
+
+# -- docs examples --------------------------------------------------------------
+
+BODIES = {'/pipelines': PipelineConfig, '/extract': ExtractRequest,
+          '/construct': ConstructRequest, '/coreference': CoreferenceRequest,
+          '/search': SearchRequest, '/link': LinkRequest}
+KINDS = {'knowledge_base': ComponentKind.KNOWLEDGE_BASES,
+         'constructor': ComponentKind.CONSTRUCTORS,
+         'disambiguator': ComponentKind.DISAMBIGUATORS,
+         'extractor': ComponentKind.EXTRACTORS,
+         'coreference': ComponentKind.COREFERENCE_RESOLVERS}
+
+
+def docs_examples(client) -> dict[str, dict[str, dict]]:
+    """The request-body examples of each route, as /openapi.json lists them."""
+    paths = client.get('/openapi.json').json()['paths']
+    return {path: paths[path]['post']['requestBody']['content']['application/json']['examples']
+            for path in BODIES}
+
+
+def test_every_request_body_has_valid_examples(client):
+    for path, found in docs_examples(client).items():
+        assert len(found) >= 2, path
+        for name, example in found.items():
+            assert example['summary'], (path, name)
+            BODIES[path].model_validate(example['value'])  # raises if the example is invalid
+
+
+def test_examples_use_existing_components_and_options(client):
+    for path, found in docs_examples(client).items():
+        for example in found.values():
+            value = example['value']
+            config = value if path == '/pipelines' else value.get('pipeline')
+            for field, kind in KINDS.items():
+                component = (config or {}).get(field)
+                if component is None:
+                    continue
+                if isinstance(component, str):
+                    component = {'name': component}
+                assert component['name'] in catalog.names(kind), (path, component)
+                info = catalog.detail(kind, component['name'])
+                if info['error'] is None:  # options are known only when the plugin loads
+                    accepted = {p['name'] for p in info['parameters']}
+                    assert set(component.get('options', {})) <= accepted, (path, component)
+
+
+# -- extraction unit and constructors --------------------------------------------
+
+@pytest.mark.parametrize('unit, texts', [
+    ('sentence', ['Marie Curie was born in Warsaw.', 'She was a physicist.']),
+    ('paragraph', [TEXT]),
+])
+def test_extract_sends_the_chosen_unit(client, unit, texts):
+    body = client.post('/extract', json={'text': TEXT, 'unit': unit}).json()
+    assert pipeline_of(client, body['pipeline_id']).kbel.extractor.texts == texts
+
+
+def test_unknown_unit_is_422(client):
+    assert client.post('/extract', json={'text': TEXT, 'unit': 'word'}).status_code == 422
+
+
+def test_construct_with_a_constructor_needs_no_other_stage(client):
+    config = {'knowledge_base': 'empty', 'constructor': 'test-api-constructor'}
+    body = client.post('/construct', json={'pipeline': config, 'text': TEXT}).json()
+    assert [(s['subject']['iri'], s['value']['iri']) for s in body['statements']] == [
+        (WD + 'Q7186', WD + 'Q270')]
+    assert pipeline_of(client, body['pipeline_id']).config.constructor.name == (
+        'test-api-constructor')
+
+
+def test_constructor_options_reach_the_plugin(client):
+    config = {'knowledge_base': 'empty', 'constructor': {
+        'name': 'test-api-constructor', 'options': {'subject': 'Q7251'}}}
+    body = client.post('/construct?stream=true', json={'pipeline': config, 'text': TEXT})
+    assert [s['subject']['iri'] for s in ndjson(body)] == [WD + 'Q7251']

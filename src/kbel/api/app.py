@@ -25,8 +25,10 @@ HTTP interface to [KBEL](https://github.com/lapic-ufjf/kbel): extract triples
 from text and link them to a knowledge base (Wikidata by default).
 
 1. Pick the components: `GET /extractors`, `/disambiguators`,
-   `/coreference-resolvers` and `/knowledge-bases` list them, and
-   `GET /<kind>/<name>` shows the options of one.
+   `/coreference-resolvers`, `/knowledge-bases` and `/constructors` list
+   them, and `GET /<kind>/<name>` shows the options of one. A constructor
+   is an end-to-end solution that replaces extraction, search and
+   disambiguation in `/construct`.
 2. Create a pipeline with `POST /pipelines` (or send the configuration inline
    in each request as `pipeline`). Models are loaded once per configuration.
 3. Run a step: `/extract`, `/construct`, `/coreference`, `/search` or `/link`.

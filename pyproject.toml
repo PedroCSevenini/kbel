@@ -56,6 +56,12 @@ llm = [
     "langchain-ollama>=0.3,<2",
 ]
 
+mcp = [
+    "langchain>=1,<2",
+    "langchain-openai>=0.3,<2",
+    "langchain-mcp-adapters>=0.3,<1",
+]
+
 pdf = [
     "langchain-community", 
     "langchain-text-splitters", 
@@ -85,6 +91,11 @@ kggen = ["kg-gen>=0.4"]
 coreference = ["fastcoref>=2.1.6", "spacy>=3.7"]
 wikontic = ["wikontic @ git+https://github.com/marcelomachado/Wikontic.git@main"]
 evaluation = ["pandas", "matplotlib", "jupyter"]
+docs = [
+    "mkdocs>=1.6,<2",
+    "mkdocs-material>=9.6,<10",
+    "mkdocstrings[python]>=0.26,<2",
+]
 
 mrebel = [
     "torch>=2",

@@ -25,6 +25,7 @@ from kbel.constructors.llm import (
     StatementList,
     StatementSpec,
     ValueSpec,
+    sliding_windows,
     to_statement,
 )
 
@@ -73,7 +74,7 @@ def build(statements, **options):
 
 
 def test_one_prompt_per_paragraph_and_no_knowledge_base_is_needed():
-    kbel, model = build([spec(value={'type': 'item', 'value': WD + 'Q270'})])
+    kbel, model = build([spec(value={'type': 'item', 'value': WD + 'Q270'})], unit='paragraph')
     statements = list(kbel.construct('Marie Curie was born in Warsaw. She won.\n\nOther paragraph.'))
     assert statements == [Statement(item(7186), ValueSnak(prop(19), item(270)))]
     assert len(model.calls) == 2
@@ -177,7 +178,7 @@ def test_the_answer_may_come_in_a_code_fence():
 
 
 def test_repeated_statements_are_yielded_once():
-    kbel, model = build([spec(value={'type': 'item', 'value': WD + 'Q270'})])
+    kbel, model = build([spec(value={'type': 'item', 'value': WD + 'Q270'})], unit='paragraph')
     assert len(list(kbel.construct('One.\n\nTwo.\n\nThree.'))) == 1
     assert len(model.calls) == 3
 
@@ -186,7 +187,7 @@ def test_sentences_can_be_the_unit_and_long_paragraphs_are_cut():
     kbel, model = build([], unit='sentence')
     list(kbel.construct('First one. Second one.'))
     assert len(model.calls) == 2
-    kbel, model = build([], max_unit_words=3)
+    kbel, model = build([], unit='paragraph', max_unit_words=3)
     list(kbel.construct('One two three. Four five six.'))
     assert len(model.calls) == 2
 
@@ -212,7 +213,41 @@ def test_a_failing_model_raises():
 
 def test_options_are_validated_and_it_is_builtin():
     model = ScriptedModel(calls=[])
-    for options in ({'max_concurrency': 0}, {'unit': 'word'}):
+    for options in ({'max_concurrency': 0}, {'unit': 'word'}, {'overlap': -1}, {'max_unit_words': 0}):
         with pytest.raises(ValueError):
             Constructor('llm', model=model, **options)
-    assert Constructor.is_known('llm') and LLMConstructor.unit == 'paragraph'
+    assert Constructor.is_known('llm') and LLMConstructor.unit == 'window'
+
+
+def test_a_short_text_is_a_single_call_even_with_several_paragraphs():
+    kbel, model = build([])
+    list(kbel.construct('One.\n\nTwo.\n\nThree.'))
+    [[_, human]] = model.calls
+    assert human == 'Text:\nOne.\n\nTwo.\n\nThree.'
+
+
+def test_windows_are_packed_and_slide_with_the_previous_sentences_as_context():
+    text = 'A b c d. E f g h.\n\nI j k l. M n o p. Q r s t.'
+    assert sliding_windows(text, 8, overlap=1) == [
+        (None, 'A b c d. E f g h.'),
+        ('g h.', 'I j k l. M n o p.'),
+        ('o p.', 'Q r s t.'),
+    ]
+    assert [c for c, _ in sliding_windows(text, 8, overlap=0)] == [None, None, None]
+    assert sliding_windows('', 8) == []
+
+
+def test_a_sentence_longer_than_a_window_is_cut():
+    assert [w for _, w in sliding_windows('a b c d e f g', 3, overlap=0)] == [
+        'a b c', 'd e f', 'g']
+
+
+def test_the_context_reaches_the_prompt_apart_from_the_text():
+    kbel, model = build([], max_unit_words=16, max_concurrency=1)
+    list(kbel.construct(
+        'Marie Curie was born in Warsaw in Poland. '
+        'She later moved to Paris and studied there for years.'))
+    second = model.calls[1][1]
+    assert len(model.calls) == 2
+    assert second.startswith('Context') and 'in Poland.' in second.split('Text:')[0]
+    assert second.endswith('Text:\nShe later moved to Paris and studied there for years.')

@@ -116,3 +116,24 @@ def test_looks_like_literal():
     assert looks_like_literal('1903') and looks_like_literal('12 books')
     assert looks_like_literal('unknown') and looks_like_literal('June 2010')
     assert not looks_like_literal('Warsaw') and not looks_like_literal('Marie Curie')
+
+
+# -- Portuguese ------------------------------------------------------------------
+
+
+def test_portuguese_dates():
+    assert str(parse_time('7 de novembro de 1867', 'pt').time.date()) == '1867-11-07'
+    assert parse_time('em 1895', 'pt').precision.value == 9
+    assert parse_time('novembro de 1867').precision.value == 10  # month names need no language
+    assert parse_time('década de 1990', 'pt').precision.value == 8
+    assert str(parse_time('15/03/2020', 'pt').time.date()) == '2020-03-15'
+    assert parse_time('15/03/2020', 'en') is None  # day/month order is only assumed for pt
+    assert parse_time('30 de fevereiro de 2000', 'pt') is None
+
+
+def test_portuguese_numbers_follow_the_language():
+    assert parse_quantity('1,234', 'en') == (Decimal(1234), None)
+    assert parse_quantity('1,5 metros', 'pt') == (Decimal('1.5'), 'metros')
+    assert parse_quantity('1.234,5 km', 'pt') == (Decimal('1234.5'), 'km')
+    assert parse_quantity('3 milhões de habitantes', 'pt') == (Decimal(3000000), 'habitantes')
+    assert parse_quantity('doze', 'pt') == (Decimal(12), None)

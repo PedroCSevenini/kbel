@@ -20,6 +20,7 @@ from kbel.api.schemas import (
     CoreferenceRequest,
     ExtractRequest,
     LinkRequest,
+    LinkTriplesRequest,
     SearchRequest,
 )
 from kbel.core.candidate import Candidate
@@ -85,3 +86,12 @@ def link(kbel: KBEL, request: LinkRequest) -> AsyncIterator[tuple[Mention, list[
     return kbel.alink_many([m.to_mention() for m in request.mentions],
                            search_limit=request.search_limit, limit=request.limit,
                            max_concurrency=request.max_concurrency)
+
+
+def link_triples(kbel: KBEL, request: LinkTriplesRequest) -> AsyncIterator:
+    """The `_Linked` of each triple, in order (see `KBEL.alink_triples`)."""
+    require(kbel, 'disambiguator')
+    items = [(Triple(t.subject, t.predicate, t.object), t.text, t.context) for t in request.triples]
+    return kbel._alink_triples(items, request.language, kbel._limit(request.search_limit),
+                               request.limit, request.max_concurrency,
+                               with_candidates=request.candidates)

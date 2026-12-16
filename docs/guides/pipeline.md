@@ -139,6 +139,35 @@ the value is unknown or that there is none has no links. A part that cannot
 be linked gets an empty list; the other parts are not lost. Mentions are
 linked concurrently and identical mentions only once.
 
+Dates and numbers are read in English and in Portuguese: month names of both
+are always understood (*23 June 1912*, *7 de novembro de 1867*, *novembro de
+1867*, *década de 1990*), and with `language='pt'` numbers follow the
+Portuguese format (*1.234,5*, *1,5 m*, *3 milhões*) and dates may be written
+*15/03/2020*.
+
+## Link triples extracted elsewhere
+
+An application that extracts the triples itself (with its own prompt, or
+keeping where each triple is in the text) can leave the alignment to KBEL with
+`link_triples`. Each item is `(triple, sentence, context)`, and each triple is
+linked exactly as in `extract_and_link`, the object by the predicate's datatype:
+
+```python
+from kbel import Triple
+
+items = [(Triple('Marie Curie', 'place of birth', 'Warsaw'),
+          'Marie Curie nasceu em Varsóvia em 7 de novembro de 1867.', None),
+         (Triple('Marie Curie', 'date of birth', '7 de novembro de 1867'),
+          'Marie Curie nasceu em Varsóvia em 7 de novembro de 1867.', None)]
+for triple, (subjects, predicates, objects) in kbel.link_triples(items, language='pt', limit=1):
+    print(triple.object, objects[0].entity)
+# Warsaw Item(wd:Q270)
+# 7 de novembro de 1867 Time(1867-11-07, DAY)
+```
+
+Over HTTP, `POST /link-triples` also returns the search results of each part
+(what a reviewer can choose from).
+
 ## Resolve coreferences
 
 Most extractors work on one sentence at a time, so *"She won the Nobel

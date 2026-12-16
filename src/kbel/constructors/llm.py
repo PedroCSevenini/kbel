@@ -4,7 +4,7 @@
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -23,6 +23,7 @@ from kif_lib import (
 )
 from pydantic import BaseModel, Field
 
+from kbel.core.text import split_paragraphs, split_sentences
 from kbel.core.values import parse_time
 
 from .abc import Constructor
@@ -73,7 +74,63 @@ identifier.
 
 {format_instructions}"""
 
-HUMAN_PROMPT = 'Text:\n{text}'
+HUMAN_PROMPT = '{context}Text:\n{text}'
+
+CONTEXT_PROMPT = (
+    'Context (what comes right before the text, processed separately: use it only to resolve '
+    'references and to complete facts that the text states):\n{context}\n\n')
+
+
+def sliding_windows(
+    text: str, max_words: int, overlap: int = 2,
+) -> list[tuple[str | None, str]]:
+    """(context, window) pairs covering `text` with as few windows as possible.
+
+    Each window is filled with whole sentences, across paragraphs, up to
+    `max_words` words (a longer sentence is cut between words). Windows do
+    not repeat each other: the context of a window is the last `overlap`
+    sentences before it (at most ``max_words // 4`` words), None for the
+    first one.
+    """
+    sentences: list[tuple[int, str]] = []
+    for number, paragraph in enumerate(split_paragraphs(text)):
+        for sentence in split_sentences(paragraph):
+            words = sentence.split()
+            if len(words) <= max_words:
+                sentences.append((number, sentence))
+            else:
+                sentences.extend(
+                    (number, ' '.join(words[i:i + max_words]))
+                    for i in range(0, len(words), max_words))
+
+    def join(items: list[tuple[int, str]]) -> str:
+        out = ''
+        for i, (number, sentence) in enumerate(items):
+            if i:
+                out += ' ' if number == items[i - 1][0] else '\n\n'
+            out += sentence
+        return out
+
+    bounds: list[tuple[int, int]] = []
+    start = size = 0
+    for i, (_, sentence) in enumerate(sentences):
+        length = len(sentence.split())
+        if i > start and size + length > max_words:
+            bounds.append((start, i))
+            start, size = i, 0
+        size += length
+    if sentences:
+        bounds.append((start, len(sentences)))
+
+    windows = []
+    for start, end in bounds:
+        context = join(sentences[max(0, start - overlap):start])
+        limit = max_words // 4
+        tail = context.split()
+        if len(tail) > limit:
+            context = ' '.join(tail[len(tail) - limit:])
+        windows.append((context or None, join(sentences[start:end])))
+    return windows
 
 
 class ValueSpec(BaseModel):
@@ -171,7 +228,7 @@ def to_statement(spec: StatementSpec, prefixes: Sequence[str] | None = None) -> 
 class LLMConstructor(Constructor, strategy_name='llm'):
     """Builds statements from a text with an LLM alone, in the vocabulary of a base.
 
-    One prompt per unit of text (a paragraph by default): the model reads
+    One prompt per window of text (see `unit`): the model reads
     the text and writes the statements, identifying entities and
     properties by their IRIs in the chosen vocabulary (Wikidata, DBpedia,
     ...) from its own knowledge. There is no search and no disambiguation:
@@ -211,17 +268,20 @@ class LLMConstructor(Constructor, strategy_name='llm'):
         iri_prefixes: If given, entities and properties must have an IRI
             that starts with one of these (e.g. ``['http://www.wikidata.org/']``);
             other statements are dropped.
-        unit: ``'paragraph'`` (default) or ``'sentence'``: what is
-            processed at a time. Paragraphs cost fewer calls and tokens.
-        max_unit_words: Paragraphs longer than this are cut between
-            sentences.
+        unit: What is processed at a time. ``'window'`` (default) packs the
+            text into as few windows of at most `max_unit_words` words as
+            possible, so a short text is a single call; ``'paragraph'`` and
+            ``'sentence'`` make one call per paragraph or sentence.
+        max_unit_words: Size limit of a window or paragraph (750 by default).
+        overlap: With windows, how many sentences before each window are
+            given as context, to resolve references across the cut.
         max_concurrency: Units processed at once.
         instructions: Extra guidance appended to the prompt (domain, how
             the vocabulary's IRIs look, relations of interest...).
     """
 
-    unit = 'paragraph'
-    max_unit_words: int | None = 250
+    unit = 'window'
+    max_unit_words: int | None = 750
 
     def __init__(
         self,
@@ -238,6 +298,7 @@ class LLMConstructor(Constructor, strategy_name='llm'):
         max_unit_words: int | None = None,
         max_concurrency: int = 8,
         instructions: str | None = None,
+        overlap: int = 2,
     ):
         super().__init__()
         try:
@@ -250,8 +311,12 @@ class LLMConstructor(Constructor, strategy_name='llm'):
             ) from e
         if max_concurrency < 1:
             raise ValueError('max_concurrency must be a positive integer.')
-        if unit not in (None, 'paragraph', 'sentence'):
-            raise ValueError("unit must be 'paragraph' or 'sentence'.")
+        if unit not in (None, 'window', 'paragraph', 'sentence'):
+            raise ValueError("unit must be 'window', 'paragraph' or 'sentence'.")
+        if max_unit_words is not None and max_unit_words < 1:
+            raise ValueError('max_unit_words must be a positive integer.')
+        if overlap < 0:
+            raise ValueError('overlap must not be negative.')
         if model is None:
             from kbel.disambiguators.llm.utils import build_model
             model = build_model(
@@ -262,6 +327,7 @@ class LLMConstructor(Constructor, strategy_name='llm'):
         self.iri_prefixes = list(iri_prefixes) if iri_prefixes else None
         self.max_concurrency = max_concurrency
         self.instructions = instructions
+        self.overlap = overlap
         if unit is not None:
             self.unit = unit
         if max_unit_words is not None:
@@ -295,25 +361,47 @@ class LLMConstructor(Constructor, strategy_name='llm'):
             convention=(f'In {known[0]}, {known[1]}.' if known else
                         f'Identify every entity and property by its full IRI in {name}.'),
             instructions=f'\n- {self.instructions}' if self.instructions else '',
+            context='',
             format_instructions=parser.get_format_instructions())
         return prompt | self._model | parser
+
+    def _units(self, text: str) -> list[tuple[str | None, str]]:
+        """(context, unit) pairs: the pieces of `text` processed one at a time."""
+        if self.unit == 'window':
+            return sliding_windows(text, self.max_unit_words, self.overlap)
+        from kbel.core.kbel import KBEL
+
+        return [(None, unit) for unit, _ in
+                KBEL.units_of(text, self.unit, self.max_unit_words)]
+
+    @staticmethod
+    def _context_prompt(context: str | None) -> str:
+        return CONTEXT_PROMPT.format(context=context) if context else ''
+
+    async def _processor(self) -> Callable[[str, str | None], Awaitable[list[Statement]]]:
+        """The function that turns one unit of text (and its context) into statements."""
+        chain = self.chain()
+
+        async def process(unit: str, context: str | None = None) -> list[Statement]:
+            answer = await chain.ainvoke(
+                {'text': unit, 'context': self._context_prompt(context)})
+            return [s for s in (to_statement(spec, self.iri_prefixes)
+                                for spec in answer.statements) if s is not None]
+
+        return process
 
     async def _aconstruct(
         self, text: str, language: str | None = None,
     ) -> AsyncIterator[Statement]:
-        from kbel.core.kbel import KBEL
-
-        chain = self.chain()
+        process = await self._processor()
         slots = asyncio.Semaphore(self.max_concurrency)
 
-        async def process(unit: str) -> list[Statement]:
+        async def limited(context: str | None, unit: str) -> list[Statement]:
             async with slots:
-                answer = await chain.ainvoke({'text': unit})
-            return [s for s in (to_statement(spec, self.iri_prefixes)
-                                for spec in answer.statements) if s is not None]
+                return await process(unit, context)
 
-        tasks = [asyncio.ensure_future(process(unit)) for unit, _ in
-                 KBEL.units_of(text, self.unit, self.max_unit_words)]
+        tasks = [asyncio.ensure_future(limited(context, unit))
+                 for context, unit in self._units(text)]
         seen: set[Statement] = set()
         try:
             for task in tasks:

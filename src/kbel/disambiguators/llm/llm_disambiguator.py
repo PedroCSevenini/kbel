@@ -9,7 +9,7 @@ from kbel.core.mention import Mention
 from kbel.core.results import DisambiguationResult
 
 from ..abc import Candidate, Disambiguator
-from .constants import EL_DEFAULT_EXAMPLES, EL_DEFAULT_PROMPT
+from .constants import EL_DEFAULT_EXAMPLES, EL_DEFAULT_PROMPT, EL_NONE_EXAMPLE, no_guessing_prompt
 from .parsers import CommaSeparatedListOutputParserSet
 from .utils import build_model
 
@@ -53,6 +53,7 @@ class LLM_Disambiguator(Disambiguator, strategy_name='llm'):
         model_params: Optional[dict[str, Any]] = None,
         model_apikey: Optional[str] = None,
         model_endpoint: Optional[str] = None,
+        allow_none: bool = False,
     ):
         """Initializes the LLM_Disambiguator.
 
@@ -67,6 +68,10 @@ class LLM_Disambiguator(Disambiguator, strategy_name='llm'):
             model_params (dict[str, Any]): Additional parameters for building the model.
             model_apikey (Optional[str]): API key for model access (not needed by ollama).
             model_endpoint (Optional[str]): Endpoint for the LLM.
+            allow_none (bool): Let the LLM answer that no candidate matches
+                (the mention then gets no links) instead of always choosing one.
+                Useful when a wrong link costs more than a missing one, e.g.
+                when people review the links.
             *args: Additional positional arguments for the base Disambiguator.
             **kwargs: Additional keyword arguments for the base Disambiguator.
         """
@@ -91,6 +96,7 @@ class LLM_Disambiguator(Disambiguator, strategy_name='llm'):
                 endpoint=model_endpoint,
                 apikey=model_apikey,
                 **(model_params or {}))
+        self._allow_none = bool(allow_none)
         self._chains: dict[bool, Any] = {}
 
     @property
@@ -189,7 +195,8 @@ Input:
 {{candidates}}
 Output:""")
         prompt_template = ChatPromptTemplate.from_messages([
-            ('system', EL_DEFAULT_PROMPT + '\n\nExamples:\n' + EL_DEFAULT_EXAMPLES),
+            ('system', no_guessing_prompt() + '\n\nExamples:\n' + EL_DEFAULT_EXAMPLES + EL_NONE_EXAMPLE
+             if self._allow_none else EL_DEFAULT_PROMPT + '\n\nExamples:\n' + EL_DEFAULT_EXAMPLES),
             ('human', u_template),
         ])
         debug = RunnableLambda(lambda entry: (LOG.debug(entry), entry)[1])

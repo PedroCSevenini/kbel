@@ -25,6 +25,7 @@ docker compose up --build    # http://localhost:8000/docs
 | `POST /coreference` | Text → text with its coreferences resolved. |
 | `POST /search` | Term → candidates of the knowledge base. |
 | `POST /link` | Mentions → ranked entities (disambiguation). |
+| `POST /link-triples` | Triples extracted elsewhere (each with its sentence and context) → the links of subject, predicate and object, the object by the predicate's datatype, plus the candidates of each part. |
 
 The steps take `pipeline_id`, or the configuration itself as `pipeline`, or
 neither (the server default: `wikidata` and `naive`). `/extract`,

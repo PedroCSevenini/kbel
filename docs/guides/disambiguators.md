@@ -4,7 +4,7 @@
 |------|----------|-------|
 | `naive` | The candidate whose label is exactly the term, otherwise the first search result. No model, no cost. | — |
 | `sim` | Embedding similarity between each candidate and the mention's sentence and context. | `similarity` |
-| `llm` | An LLM chooses among the candidates, reading the sentence and its context. It may also answer that none matches. | `llm` |
+| `llm` | An LLM chooses among the candidates, reading the sentence and its context. With `allow_none=True` it may also answer that none matches. | `llm` |
 
 **`sim`** embeds each candidate as `"label: description"` and scores it with
 
@@ -30,4 +30,12 @@ sim.scores(mention, candidates)          # the score of every candidate
 ```
 
 **`llm`** takes a LangChain chat model, or the settings to build one (see
-[Using LLMs](llms.md)).
+[Using LLMs](llms.md)). By default it always chooses a candidate. With
+`allow_none=True` its prompt tells it not to guess and to answer `NONE` when no
+candidate fits the sentence; the mention then gets no links. Use it when a
+wrong link costs more than a missing one, for instance when people review the
+links:
+
+```python
+Disambiguator('llm', model=chat_model, allow_none=True)
+```

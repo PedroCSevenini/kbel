@@ -191,6 +191,29 @@ class LinkRequest(PipelineSelector):
     max_concurrency: int = Field(8, ge=1, le=64)
 
 
+class TripleIn(BaseModel):
+    """A triple extracted elsewhere, with the sentence and context it comes from."""
+
+    subject: str = Field(min_length=1)
+    predicate: str = Field(min_length=1)
+    object: str = Field(min_length=1)
+    text: str | None = Field(None, description='The sentence of the triple (defaults to the '
+                                               'triple itself).')
+    context: str | None = Field(None, description='A wider context, e.g. the paragraph.')
+
+
+class LinkTriplesRequest(PipelineSelector):
+    triples: list[TripleIn] = Field(min_length=1, max_length=500)
+    language: str | None = Field(None, description='Language of the text, e.g. "pt": it decides '
+                                                   'how dates and numbers are read.')
+    search_limit: int | None = Field(None, ge=1, le=100,
+                                     description="Defaults to the pipeline's search_limit.")
+    limit: int = Field(10, ge=1, le=100, description='Ranked links returned per part.')
+    max_concurrency: int = Field(8, ge=1, le=64)
+    candidates: bool = Field(True, description='Also return the search results of each part '
+                                               '(what a reviewer can choose from).')
+
+
 # -- results -------------------------------------------------------------------
 
 #: A KIF value as JSON: ``{"type": "item", "iri": ...}``,
@@ -263,6 +286,27 @@ class MentionLinks(BaseModel):
 class LinkResponse(BaseModel):
     pipeline_id: str
     results: list[MentionLinks]
+
+
+class PartLinks(BaseModel):
+    links: list[LinkOut]
+    candidates: list[CandidateOut] = Field(
+        default_factory=list, description='Search results (with "candidates": true).')
+
+
+class TripleLinks(BaseModel):
+    triple: TripleOut
+    subject: PartLinks
+    predicate: PartLinks
+    object: PartLinks
+    snak: Literal['value', 'some_value', 'no_value'] = Field(
+        'value', description='"some_value" / "no_value" when the object says that the value is '
+                             'unknown / does not exist (then the object has no links).')
+
+
+class LinkTriplesResponse(BaseModel):
+    pipeline_id: str
+    results: list[TripleLinks]
 
 
 class Health(BaseModel):

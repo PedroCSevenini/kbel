@@ -106,8 +106,26 @@ def _entity(entity: dict[str, Any]) -> tuple[str | None, str]:
     return WD + qid, name
 
 
-def convert(doc: dict[str, Any], docid: str) -> dict[str, Any]:
-    """A Linked-DocRED document in the T-REx layout used by the evaluator."""
+def relation_labels(dataset: Path) -> dict[str, str]:
+    """Property id -> English label (``P19`` -> ``place of birth``), from ``rel_info.json``.
+
+    Read from the dataset's folder, or from the default data folder; empty
+    when the file is missing (the predicates then have no surface form).
+    """
+    for folder in (Path(dataset).parent, DATA_DIR):
+        path = folder / 'rel_info.json'
+        if path.exists():
+            return json.loads(path.read_text(encoding='utf-8'))
+    return {}
+
+
+def convert(doc: dict[str, Any], docid: str,
+            labels: dict[str, str] | None = None) -> dict[str, Any]:
+    """A Linked-DocRED document in the T-REx layout used by the evaluator.
+
+    `labels` (see `relation_labels`) gives the predicates their surface form.
+    """
+    labels = labels or {}
     text, bounds = '', []
     for tokens in doc['sents']:
         sentence = detokenize(tokens)
@@ -127,7 +145,8 @@ def convert(doc: dict[str, Any], docid: str) -> dict[str, Any]:
             'sentence_id': max(sentences),
             'annotator': 'human',
             'subject': {'uri': head_iri or f'literal:{head_name}', 'surfaceform': head_name},
-            'predicate': {'uri': WDT + relation['r'], 'surfaceform': None},
+            'predicate': {'uri': WDT + relation['r'],
+                          'surfaceform': labels.get(relation['r'])},
             'object': {'uri': tail_uri, 'surfaceform': tail_name},
         })
     triples = [t for t in triples if t['subject']['uri'].startswith(WD)]
@@ -151,7 +170,8 @@ def load_dataset(path: Path) -> list[dict[str, Any]]:
         raise SystemExit(f'{path}: not a Linked-DocRED file (expected `entities` with '
                          '`entity_linking` and `relations`).')
     split = path.stem.split('_')[0]
-    return [convert(doc, f'{split}-{i:04d}') for i, doc in enumerate(docs)]
+    labels = relation_labels(path)
+    return [convert(doc, f'{split}-{i:04d}', labels) for i, doc in enumerate(docs)]
 
 
 def download(files: tuple[str, ...] = ('dev.json', 'rel_info.json', 'README.md'),

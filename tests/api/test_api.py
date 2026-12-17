@@ -28,6 +28,7 @@ from kbel.api.schemas import (
     CoreferenceRequest,
     ExtractRequest,
     LinkRequest,
+    LinkTriplesRequest,
     PipelineConfig,
     SearchRequest,
 )
@@ -459,11 +460,44 @@ def test_link_needs_mentions(client):
     assert client.post('/link', json={'mentions': []}).status_code == 422
 
 
+def test_link_triples(client, searches):
+    triples = [
+        {'subject': 'Marie Curie', 'predicate': 'place of birth', 'object': 'Warsaw',
+         'text': 'Marie Curie was born in Warsaw.'},
+        {'subject': 'Marie Curie', 'predicate': 'date of birth', 'object': '7 de novembro de 1867'},
+        {'subject': 'She', 'predicate': 'occupation', 'object': 'physicist'},
+    ]
+    body = client.post('/link-triples', json={'triples': triples, 'language': 'pt'}).json()
+    born, date, she = body['results']
+    assert born['triple'] == {'subject': 'Marie Curie', 'predicate': 'place of birth',
+                              'object': 'Warsaw'}
+    assert born['predicate']['links'][0]['entity']['iri'] == WD + 'P19'
+    assert born['object']['links'][0]['entity'] == {'type': 'item', 'iri': WD + 'Q270'}
+    assert born['object']['candidates'][0]['label'] == 'Warsaw'  # what a reviewer can choose
+    # the object follows the predicate's datatype: a date, read in Portuguese
+    assert date['object']['links'][0]['entity'] == {
+        'type': 'time', 'value': '1867-11-07T00:00:00+00:00', 'precision': 'day'}
+    assert date['object']['links'][0]['is_literal'] is True and date['object']['candidates'] == []
+    assert she['subject'] == {'links': [], 'candidates': []} and she['snak'] == 'value'
+
+
+def test_link_triples_without_candidates_and_streamed(client, searches):
+    triple = {'subject': 'Marie Curie', 'predicate': 'place of birth', 'object': 'Warsaw'}
+    body = client.post('/link-triples', json={'triples': [triple], 'candidates': False}).json()
+    assert body['results'][0]['object']['candidates'] == []
+    response = client.post('/link-triples?stream=true', json={'triples': [triple]})
+    assert [r['triple']['object'] for r in ndjson(response)] == ['Warsaw']
+
+
+def test_link_triples_needs_triples(client):
+    assert client.post('/link-triples', json={'triples': []}).status_code == 422
+
+
 # -- docs examples --------------------------------------------------------------
 
 BODIES = {'/pipelines': PipelineConfig, '/extract': ExtractRequest,
           '/construct': ConstructRequest, '/coreference': CoreferenceRequest,
-          '/search': SearchRequest, '/link': LinkRequest}
+          '/search': SearchRequest, '/link': LinkRequest, '/link-triples': LinkTriplesRequest}
 KINDS = {'knowledge_base': ComponentKind.KNOWLEDGE_BASES,
          'constructor': ComponentKind.CONSTRUCTORS,
          'disambiguator': ComponentKind.DISAMBIGUATORS,

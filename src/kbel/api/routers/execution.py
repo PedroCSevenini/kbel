@@ -20,12 +20,15 @@ from kbel.api.schemas import (
     ExtractResponse,
     LinkRequest,
     LinkResponse,
+    LinkTriplesRequest,
+    LinkTriplesResponse,
     SearchRequest,
     SearchResponse,
 )
 from kbel.api.serializers import (
     RDF_MEDIA_TYPES,
     candidate_to_dict,
+    linked_triple_to_dict,
     mention_links_to_dict,
     statement_to_dict,
     statements_to_rdf,
@@ -45,6 +48,7 @@ ConstructBody = Annotated[ConstructRequest, Body(openapi_examples=examples.CONST
 CoreferenceBody = Annotated[CoreferenceRequest, Body(openapi_examples=examples.COREFERENCE)]
 SearchBody = Annotated[SearchRequest, Body(openapi_examples=examples.SEARCH)]
 LinkBody = Annotated[LinkRequest, Body(openapi_examples=examples.LINK)]
+LinkTriplesBody = Annotated[LinkTriplesRequest, Body(openapi_examples=examples.LINK_TRIPLES)]
 
 
 @router.post('/extract', response_model=ExtractResponse, summary='Extract triples from a text',
@@ -146,4 +150,23 @@ async def link(body: LinkBody, request: Request, stream: bool = STREAM):
             mention_links_to_dict, runner.link(kbel, body)))
     async with store.use(pipeline) as kbel:
         results = [mention_links_to_dict(r) async for r in runner.link(kbel, body)]
+    return {'pipeline_id': pipeline.id, 'results': results}
+
+
+@router.post('/link-triples', response_model=LinkTriplesResponse,
+             summary='Link triples extracted elsewhere',
+             responses={200: {'content': NDJSON}})
+async def link_triples(body: LinkTriplesBody, request: Request, stream: bool = STREAM):
+    """For applications that extract triples themselves: links the subject,
+    predicate and object of each triple, with its sentence and context. The
+    object follows the datatype of the linked predicate (an item is linked, a
+    date or number is parsed in the text's `language`), and with `candidates`
+    each part also carries its search results."""
+    store = get_store(request)
+    pipeline = await resolve_pipeline(request, body)
+    if stream:
+        return stream_ndjson(store, pipeline, lambda kbel: runner.amap(
+            linked_triple_to_dict, runner.link_triples(kbel, body)))
+    async with store.use(pipeline) as kbel:
+        results = [linked_triple_to_dict(r) async for r in runner.link_triples(kbel, body)]
     return {'pipeline_id': pipeline.id, 'results': results}

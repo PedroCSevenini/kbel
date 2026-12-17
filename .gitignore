@@ -33,3 +33,5 @@ stanford-corenlp-*/
 /evaluation/dataset/re-nlg_*.json
 /evaluation/dataset/docred/
 /evaluation/runs/
+
+/site/

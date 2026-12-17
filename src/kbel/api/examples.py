@@ -176,3 +176,26 @@ LINK = {
         'The LLM picks the candidates that fit the sentence and its context.'),
     'by_id': _by_id(mentions=_MENTIONS, limit=3),
 }
+
+
+_TRIPLES = [
+    {'subject': 'Marie Curie', 'predicate': 'place of birth', 'object': 'Varsóvia',
+     'text': 'Marie Curie nasceu em Varsóvia, em 7 de novembro de 1867.'},
+    {'subject': 'Marie Curie', 'predicate': 'date of birth', 'object': '7 de novembro de 1867',
+     'text': 'Marie Curie nasceu em Varsóvia, em 7 de novembro de 1867.'},
+]
+
+LINK_TRIPLES = {
+    'naive': _example(
+        'Triples extracted elsewhere (server default)', {'triples': _TRIPLES, 'language': 'pt',
+                                                         'limit': 1},
+        'The object follows the datatype of the linked predicate: a place is linked, the '
+        'date is read in Portuguese.'),
+    'llm': _example(
+        'LLM disambiguator that may refuse', {
+            'pipeline': {'knowledge_base': 'wikidata',
+                         'disambiguator': {'name': 'llm',
+                                           'options': {**LLM_OPTIONS, 'allow_none': True}}},
+            'triples': _TRIPLES, 'language': 'pt', 'limit': 1},
+        'With allow_none the LLM may answer that no candidate fits; the part then has no links.'),
+}

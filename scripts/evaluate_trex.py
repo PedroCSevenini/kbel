@@ -80,12 +80,16 @@ EXTRACTOR_MODULES = {
     'relik-cie': 'kbel.extractors.relik',
     'kggen': 'kbel.extractors.kggen',
     'kggen-cluster': 'kbel.extractors.kggen',
+    'wikontic': 'kbel.extractors.wikontic',
 }
 
-LANGCHAIN_LLM_PLUGINS = {'llm'}
+LANGCHAIN_LLM_PLUGINS = {'llm', 'mcp-agent'}
+OPENAI_STYLE_PLUGINS = {'wikontic'}
 LITELLM_PLUGINS = {'kggen', 'kggen-cluster'}
 COREFERENCE_MODULES = {
     'fastcoref': 'kbel.coreference.fastcoref',
+    'spacy': 'kbel.coreference.spacy_coref',
+    'maverick': 'kbel.coreference.maverick_coref',
 }
 DISAMBIGUATOR_MODULES = {
     'naive': 'kbel.disambiguators.naive',
@@ -447,6 +451,7 @@ class Trace:
     disambiguations: list[dict[str, Any]] = field(default_factory=list)
     coreferences: list[dict[str, Any]] = field(default_factory=list)
     objects: list[dict[str, Any]] = field(default_factory=list)
+    unit: str | None = None
     resolved: str | None = None
     first_statement_s: float | None = None
 
@@ -477,20 +482,24 @@ class Probe:
         self.trace: Trace | None = None
         extractor, disambiguator = kbel.extractor, kbel.disambiguator
 
-        original_aextract_batch = extractor.aextract_batch
+        original_aextract_batch = extractor.aextract_batch if extractor is not None else None
         original_lookup = kbel.candidates_lookup
-        original_adisambiguate = disambiguator.adisambiguate
+        original_adisambiguate = (disambiguator.adisambiguate
+                                  if disambiguator is not None else None)
+        original_aconstruct_with = kbel.aconstruct_with
         coreference = kbel.coreference
         original_aresolve = coreference.aresolve if coreference is not None else None
 
         async def aextract_batch(texts: list[str], *args: Any, **kwargs: Any):
             trace = self.trace
             rec: dict[str, Any] = {'sentences': list(texts), 'start': trace.now()}
+            batch: list[list[Any]] = []
             try:
-                batch = await original_aextract_batch(texts, *args, **kwargs)
+                async for triples in original_aextract_batch(texts, *args, **kwargs):
+                    batch.append(triples)
+                    yield triples
                 rec['triples'] = [[[t.subject, t.predicate, t.object] for t in triples]
                                   for triples in batch]
-                return batch
             except BaseException as e:
                 rec['error'] = _error(e)
                 raise
@@ -567,9 +576,32 @@ class Probe:
                 rec['end'] = trace.now()
                 trace.coreferences.append(rec)
 
-        extractor.aextract_batch = aextract_batch
+        def aconstruct_with(text: str, extract: Any, *args: Any, **kwargs: Any):
+            trace = self.trace
+            trace.unit = kwargs.get('unit', 'paragraph')
+
+            def recorded(texts: list[str]):
+                rec: dict[str, Any] = {'sentences': list(texts), 'start': trace.now()}
+                try:
+                    batch = extract(texts)
+                    rec['triples'] = [[[t.subject, t.predicate, t.object] for t in triples]
+                                      for triples in batch]
+                    return batch
+                except BaseException as e:
+                    rec['error'] = _error(e)
+                    raise
+                finally:
+                    rec['end'] = trace.now()
+                    trace.extractions.append(rec)
+
+            return original_aconstruct_with(text, recorded, *args, **kwargs)
+
+        if extractor is not None:
+            extractor.aextract_batch = aextract_batch
         kbel.candidates_lookup = candidates_lookup
-        disambiguator.adisambiguate = adisambiguate
+        if disambiguator is not None:
+            disambiguator.adisambiguate = adisambiguate
+        kbel.aconstruct_with = aconstruct_with
         kbel._to_statement = to_statement
         if coreference is not None:
             coreference.aresolve = aresolve
@@ -624,7 +656,7 @@ async def construct_document(kbel: Any, probe: Probe, text: str,
     async def consume() -> None:
         async for statement in kbel.aconstruct(
                 text, language=args.language, search_limit=args.search_limit,
-                max_concurrency=args.max_concurrency):
+                max_concurrency=args.max_concurrency, unit=args.unit):
             if trace.first_statement_s is None:
                 trace.first_statement_s = trace.now()
             statements.append(statement)
@@ -648,6 +680,9 @@ def build_record(doc: dict[str, Any], text: str, n_sentences: int,
 
     if trace.resolved is not None:
         units = KBEL.sentences_with_context(trace.resolved)
+    if trace.unit == 'paragraph':
+        from kbel.core.text import split_paragraphs
+        units = [(p, None) for p in split_paragraphs(text)]
     gold = gold_triples(doc, args.gold_annotators, args.include_literals,
                         args.max_sentences)
     predicted = [_statement_ids(s) for s in statements]
@@ -942,6 +977,10 @@ def plugin_options(name: str, options: dict[str, Any],
             target = {'model': f'openai/{args.llm_model}', 'api_base': args.llm_endpoint}
         options = {**target, 'temperature': args.llm_temperature, **options}
         return {**options, 'api_key': key}, {**options, 'api_key': f'<env:{key_env}>'}
+    if name in OPENAI_STYLE_PLUGINS and not {'model', 'extractor'} & set(options):
+        key_env, key = llm_api_key(args)
+        options = {'model': args.llm_model, 'base_url': args.llm_endpoint, **options}
+        return {**options, 'api_key': key}, {**options, 'api_key': f'<env:{key_env}>'}
     if name not in LANGCHAIN_LLM_PLUGINS or 'model' in options:
         return dict(options), dict(options)
     key_env, key = llm_api_key(args)
@@ -956,10 +995,26 @@ def fingerprint(args: argparse.Namespace, ext_log: dict, dis_log: dict,
                 kb_opts: dict, coref_opts: dict | None = None) -> dict[str, Any]:
     """Everything that changes the results of a document."""
     dataset = Path(args.dataset)
+    if args.constructor:
+        return {
+            'schema': SCHEMA_VERSION,
+            'dataset': dataset.name,
+            'dataset_bytes': dataset.stat().st_size if dataset.exists() else None,
+            'constructor': args.constructor, 'constructor_options': coref_opts or {},
+            'knowledge_base': args.kb, 'kb_options': kb_opts,
+            'extractor': None,
+            'disambiguator': args.disambiguator, 'disambiguator_options': dis_log,
+            'search_limit': args.search_limit, 'language': args.language,
+            'max_sentences': args.max_sentences,
+            'gold_annotators': sorted(args.gold_annotators or []),
+            'include_literals': args.include_literals,
+        }
     coreference = {'coreference': args.coreference, 'coreference_options': coref_opts or {}} \
         if args.coreference else {}
+    unit = {'unit': args.unit} if args.unit else {}
     return {
         **coreference,
+        **unit,
         'schema': SCHEMA_VERSION,
         'dataset': dataset.name,
         'dataset_bytes': dataset.stat().st_size if dataset.exists() else None,
@@ -1005,10 +1060,17 @@ def check_config(path: Path, fp: dict[str, Any], force: bool) -> None:
 
 
 def default_output(args: argparse.Namespace) -> Path:
+    if args.constructor:
+        parts = [args.dataset_name, args.kb, args.constructor, args.disambiguator]
+        if args.max_sentences:
+            parts.append(f's{args.max_sentences}')
+        name = '_'.join(re.sub(r'[^A-Za-z0-9.-]+', '-', p) for p in parts)
+        return Path(args.output_dir) / f'{name}.jsonl'
     parts = [args.dataset_name, args.kb, args.extractor, args.disambiguator]
     if args.coreference:
         parts.insert(2, args.coreference)
-    if (LANGCHAIN_LLM_PLUGINS | LITELLM_PLUGINS) & {args.extractor, args.disambiguator}:
+    if (LANGCHAIN_LLM_PLUGINS | LITELLM_PLUGINS | OPENAI_STYLE_PLUGINS) & {
+            args.extractor, args.disambiguator}:
         parts.append(args.llm_model)
     if args.max_sentences:
         parts.append(f's{args.max_sentences}')
@@ -1019,10 +1081,30 @@ def default_output(args: argparse.Namespace) -> Path:
 def build_kbel(args: argparse.Namespace, ext_opts: dict, dis_opts: dict,
                kb_opts: dict, coref_opts: dict | None = None) -> Any:
     from kif_lib.search import Search
+    from kbel.constructors import Constructor
     from kbel.core.kbel import KBEL
     from kbel.coreference import CoreferenceResolver
     from kbel.disambiguators import Disambiguator
     from kbel.extractors import TripleExtractor
+
+    if args.constructor:
+        for module in [DISAMBIGUATOR_MODULES.get(args.disambiguator), *args.plugin]:
+            if module:
+                importlib.import_module(module)
+        if not Constructor.is_known(args.constructor):
+            raise SystemExit(f'Unknown constructor {args.constructor!r}; available: '
+                             f'{", ".join(sorted({*Constructor.registry, *Constructor.builtin}))} '
+                             '(custom plugins: --plugin MODULE)')
+        if args.kb not in Search.registry:
+            raise SystemExit(f'Unknown knowledge base {args.kb!r}; available: '
+                             f'{", ".join(sorted(Search.registry))}')
+        start = time.perf_counter()
+        kbel = KBEL(Search(args.kb, limit=args.search_limit, **kb_opts),
+                    search_limit=args.search_limit)
+        kbel.disambiguator = Disambiguator(args.disambiguator, **dis_opts)
+        kbel.constructor = Constructor(args.constructor, **(coref_opts or {}))
+        LOG.info('Constructor ready in %.1fs', time.perf_counter() - start)
+        return kbel
 
     for module in [EXTRACTOR_MODULES.get(args.extractor),
                    DISAMBIGUATOR_MODULES.get(args.disambiguator),
@@ -1116,7 +1198,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     ext_opts, ext_log = plugin_options(args.extractor, parse_options(args.extractor_opt), args)
     dis_opts, dis_log = plugin_options(args.disambiguator, parse_options(args.disambiguator_opt), args)
     kb_opts = parse_options(args.kb_opt)
-    coref_opts = parse_options(args.coreference_opt)
+    coref_opts = parse_options(args.constructor_opt if args.constructor else args.coreference_opt)
+    coref_run = coref_opts
+    if args.constructor in LANGCHAIN_LLM_PLUGINS:
+        coref_run, coref_opts = plugin_options(args.constructor, coref_opts, args)
 
     output_path = Path(args.output) if args.output else default_output(args)
     config_path = output_path.with_name(output_path.name + '.config.json')
@@ -1147,7 +1232,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             LOG.info('Nothing to do.')
             return 0
 
-        kbel = build_kbel(args, ext_opts, dis_opts, kb_opts, coref_opts)
+        kbel = build_kbel(args, ext_opts, dis_opts, kb_opts, coref_run)
 
         config = {'fingerprint': fp, 'config_hash': chash,
                   'created_at': dt.datetime.now().isoformat(timespec='seconds')}
@@ -1208,7 +1293,7 @@ def summarize(path: Path, docids: set[str] | None = None) -> dict[str, Any]:
     summary: dict[str, Any] = {
         'file': str(path),
         'knowledge_base': fp.get('knowledge_base'), 'extractor': fp.get('extractor'),
-        'coreference': fp.get('coreference'),
+        'coreference': fp.get('coreference'), 'constructor': fp.get('constructor'),
         'disambiguator': fp.get('disambiguator'),
         'documents': len(records), 'ok': len(ok),
         'error': sum(r.get('status') == 'error' for r in records.values()),
@@ -1256,7 +1341,8 @@ def print_summary(paths: list[Path], common: bool, fmt: str) -> None:
 
     rows: list[tuple[str, list[str]]] = [
         ('kb / [coreference /] extractor / disambiguator',
-         [f'{s["knowledge_base"]}/' + (f'{s["coreference"]}/' if s.get('coreference') else '')
+         [f'constructor/{s["constructor"]}' if s.get('constructor') else
+          f'{s["knowledge_base"]}/' + (f'{s["coreference"]}/' if s.get('coreference') else '')
           + f'{s["extractor"]}/{s["disambiguator"]}' for s in summaries]),
         ('documents (ok/err/timeout)',
          [f'{s["ok"]}/{s["error"]}/{s["timeout"]}' for s in summaries]),
@@ -1482,12 +1568,19 @@ def build_parser(dataset_name: str = 'trex', default_dataset: Path = DEFAULT_DAT
                    help='extractor option (repeatable)')
     g.add_argument('-D', '--disambiguator-opt', action='append', metavar='KEY=VALUE',
                    help='disambiguator option (repeatable)')
+    g.add_argument('--constructor', metavar='NAME',
+                   help='evaluate a complete construction solution (a Constructor plugin) '
+                        'instead of the extractor / disambiguator pipeline')
+    g.add_argument('-X', '--constructor-opt', action='append', metavar='KEY=VALUE',
+                   help='constructor option (repeatable)')
     g.add_argument('--coreference', metavar='NAME',
                    help='resolve coreferences before anything else (fastcoref, ...); default: none')
     g.add_argument('-C', '--coreference-opt', action='append', metavar='KEY=VALUE',
                    help='coreference option (repeatable)')
     g.add_argument('--plugin', action='append', default=[], metavar='MODULE',
                    help='import MODULE to register custom plugins')
+    g.add_argument('--unit', choices=['sentence', 'paragraph'],
+                   help="what the extractor gets at a time (default: the extractor's own)")
     g.add_argument('--search-limit', type=int, default=10, help='candidates per mention')
     g.add_argument('--language', default='en', help='language of the mentions')
     g.add_argument('--max-concurrency', type=int, default=8,

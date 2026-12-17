@@ -211,6 +211,113 @@ class _Linked:
     predicate: list[LinkResult] = dataclasses.field(default_factory=list)
     object: list[LinkResult] = dataclasses.field(default_factory=list)
     snak: str | None = None
+    #: Search results of subject, predicate and object (only from `_alink_triples`).
+    candidates: tuple[list[Candidate], list[Candidate], list[Candidate]] | None = None
+
+
+class _Linker:
+    """Links the parts of triples: search, disambiguation, and the object by the property's datatype.
+
+    Shared by `KBEL.construct`, `extract_and_link` and `link_triples`. Searches are
+    shared between mentions with the same term, type and language, and identical
+    mentions are linked once. `rank` orders the work (earlier triples first).
+    """
+
+    def __init__(self, kbel: 'KBEL', slots: '_PrioritySlots', search_limit: int | None,
+                 limit: int | None):
+        self.kbel = kbel
+        self.slots = slots
+        self.search_limit = search_limit
+        self.limit = limit
+        self.searches: dict[tuple, asyncio.Future] = {}
+        self.links: dict[tuple, asyncio.Future] = {}
+
+    async def _search(self, m: Mention, rank: int) -> list[Candidate]:
+        async with self.slots(rank):
+            return await asyncio.to_thread(self.kbel.candidates_lookup, m, self.search_limit)
+
+    def candidates(self, m: Mention, rank: int) -> asyncio.Future:
+        """The candidates of the mention's search (a shared future)."""
+        key = (m.term, m.entity_type, m.language)
+        if key not in self.searches:
+            self.searches[key] = asyncio.ensure_future(self._search(m, rank))
+        return self.searches[key]
+
+    async def _link_one(self, m: Mention, rank: int) -> list[LinkResult]:
+        try:
+            candidates = await self.candidates(m, rank)
+            if not candidates:
+                return []
+            async with self.slots(rank):
+                return await self.kbel._adisambiguate(m, candidates, self.limit)
+        except Exception as e:
+            LOG.warning(f'Could not link `{m.term}`: {e}')
+            return []
+
+    def link(self, m: Mention, rank: int) -> asyncio.Future:
+        key = (m.term, m.entity_type, m.text, m.context, m.language)
+        if key not in self.links:
+            self.links[key] = asyncio.ensure_future(self._link_one(m, rank))
+        return self.links[key]
+
+    async def object_of(
+            self, triple: Triple, mention: Mention, predicate: asyncio.Future,
+            early: asyncio.Future | None, rank: int) -> tuple[list[LinkResult], str | None]:
+        marker = snak_marker(triple.object)
+        if marker is not None:
+            return [], marker
+        predicates = await predicate
+        datatype = predicates[0].candidate.datatype if predicates else None
+        kind = value_class(datatype)
+        if kind == 'item':
+            return await (early if early is not None else self.link(mention, rank)), None
+        if kind == 'property':
+            return await self.link(
+                dataclasses.replace(mention, entity_type=EntityType.PROPERTY), rank), None
+        if kind == 'lexeme':
+            return [], None
+        if isinstance(datatype, QuantityDatatype):
+            parsed = parse_quantity(triple.object, mention.language)
+            if parsed is None:
+                return [], None
+            amount, unit_text = parsed
+            if unit_text is None:
+                return [LinkResult.from_literal(Quantity(amount))], None
+            unit = await self.link(dataclasses.replace(
+                mention, term=unit_text, entity_type=EntityType.ITEM), rank)
+            return ([LinkResult.from_literal(Quantity(amount, unit[0].entity))]
+                    if unit else []), None
+        value = literal(datatype, triple.object, mention.language)
+        return ([LinkResult.from_literal(value)] if value is not None else []), None
+
+    async def resolve(self, triple: Triple, mentions: tuple[Mention, Mention, Mention],
+                      rank: int) -> '_Linked':
+        subject, predicate, obj = mentions
+        predicate_links = self.link(predicate, rank)
+        early = (None if looks_like_literal(triple.object, obj.language)
+                 else self.link(obj, rank))
+        object_task = asyncio.ensure_future(
+            self.object_of(triple, obj, predicate_links, early, rank))
+        try:
+            subject_links, predicate_result = await asyncio.gather(
+                self.link(subject, rank), predicate_links)
+            object_links, snak = await object_task
+        finally:
+            object_task.cancel()
+        return _Linked(triple, subject_links, predicate_result, object_links, snak)
+
+    async def searched(self, m: Mention) -> list[Candidate]:
+        """The candidates already searched for the mention (empty if none or if it failed)."""
+        future = self.searches.get((m.term, m.entity_type, m.language))
+        if future is None:
+            return []
+        try:
+            return await future
+        except Exception:  # noqa: BLE001 — a failed search was already logged by `link`
+            return []
+
+    def futures(self) -> list[asyncio.Future]:
+        return [*self.searches.values(), *self.links.values()]
 
 
 class KBEL:
@@ -659,6 +766,85 @@ class KBEL:
         return _iterate_sync(self.alink_many(
             mentions, search_limit=search_limit, limit=limit, max_concurrency=max_concurrency))
 
+    def alink_triples(
+        self,
+        triples: Iterable[tuple[Triple, str | None, str | None]],
+        language: str | None = None,
+        search_limit: int | None = None,
+        limit: int = 10,
+        max_concurrency: int = 8,
+    ) -> AsyncIterator[tuple[Triple, tuple[list[LinkResult], list[LinkResult], list[LinkResult]]]]:
+        """Links triples that were extracted elsewhere (async iterator).
+
+        For applications that extract triples themselves (with their own
+        prompt, or keeping where each triple is in the text) and leave the
+        alignment with the knowledge base to KBEL. Each item is
+        ``(triple, text, context)``: the sentence the triple comes from and,
+        optionally, a wider context such as its paragraph (``text`` defaults
+        to the triple itself).
+
+        Yields ``(triple, (subject_links, predicate_links, object_links))``
+        in the given order, linked exactly as `extract_and_link` does: the
+        object follows the datatype of the linked predicate (an item is
+        linked, a date or a number is parsed, ``unknown value`` / ``no
+        value`` gets no links).
+        """
+        self._require(disambiguator=True)
+        self._check_concurrency(max_concurrency)
+        return self._amap_links(self._alink_triples(
+            list(triples), language, self._limit(search_limit), max(1, limit), max_concurrency))
+
+    def link_triples(
+        self,
+        triples: Iterable[tuple[Triple, str | None, str | None]],
+        language: str | None = None,
+        search_limit: int | None = None,
+        limit: int = 10,
+        max_concurrency: int = 8,
+    ) -> Iterator[tuple[Triple, tuple[list[LinkResult], list[LinkResult], list[LinkResult]]]]:
+        """Links triples extracted elsewhere (iterator); blocking counterpart of `alink_triples`."""
+        return _iterate_sync(self.alink_triples(
+            triples, language=language, search_limit=search_limit, limit=limit,
+            max_concurrency=max_concurrency))
+
+    async def _alink_triples(
+        self,
+        items: list[tuple[Triple, str | None, str | None]],
+        language: str | None,
+        search_limit: int | None,
+        limit: int,
+        max_concurrency: int,
+        with_candidates: bool = False,
+    ) -> AsyncIterator['_Linked']:
+        """`_Linked` per triple, in order; with `with_candidates`, its `candidates` are
+        the search results of subject, predicate and object (what a reviewer can choose from)."""
+        linker = _Linker(self, _PrioritySlots(max_concurrency), search_limit, limit)
+        mentions = [
+            TripleExtractor.build_mentions(
+                [triple], text or f'{triple.subject} {triple.predicate} {triple.object}',
+                context=context, language=language)[0]
+            for triple, text, context in items]
+        tasks = [asyncio.ensure_future(linker.resolve(triple, ms, rank))
+                 for rank, ((triple, _, _), ms) in enumerate(zip(items, mentions))]
+        try:
+            for task, ms in zip(tasks, mentions):
+                linked = await task
+                if with_candidates:
+                    subject, predicate, obj = ms
+                    obj_mention = (dataclasses.replace(obj, entity_type=EntityType.PROPERTY)
+                                   if linked.predicate and value_class(
+                                       linked.predicate[0].candidate.datatype) == 'property'
+                                   else obj)
+                    linked.candidates = (await linker.searched(subject),
+                                         await linker.searched(predicate),
+                                         await linker.searched(obj_mention))
+                yield linked
+        finally:
+            pending = [*tasks, *linker.futures()]
+            for future in pending:
+                future.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
     @staticmethod
     def _check_concurrency(max_concurrency: int) -> None:
         if max_concurrency < 1:
@@ -764,77 +950,8 @@ class KBEL:
         """
         text = await self.aresolve_coreference(text)
         slots = _PrioritySlots(max_concurrency)
-        searches: dict[tuple, asyncio.Future] = {}
-        links: dict[tuple, asyncio.Future] = {}
-
-        async def search(m: Mention, rank: int) -> list[Candidate]:
-            async with slots(rank):
-                return await asyncio.to_thread(self.candidates_lookup, m, search_limit)
-
-        async def link_one(m: Mention, rank: int) -> list[LinkResult]:
-            try:
-                key = (m.term, m.entity_type, m.language)
-                if key not in searches:
-                    searches[key] = asyncio.ensure_future(search(m, rank))
-                candidates = await searches[key]
-                if not candidates:
-                    return []
-                async with slots(rank):
-                    return await self._adisambiguate(m, candidates, limit)
-            except Exception as e:
-                LOG.warning(f'Could not link `{m.term}`: {e}')
-                return []
-
-        def link(m: Mention, rank: int) -> asyncio.Future:
-            key = (m.term, m.entity_type, m.text, m.context, m.language)
-            if key not in links:
-                links[key] = asyncio.ensure_future(link_one(m, rank))
-            return links[key]
-
-        async def object_of(
-                triple: Triple, mention: Mention, predicate: asyncio.Future,
-                early: asyncio.Future | None, rank: int) -> tuple[list[LinkResult], str | None]:
-            marker = snak_marker(triple.object)
-            if marker is not None:
-                return [], marker
-            predicates = await predicate
-            datatype = predicates[0].candidate.datatype if predicates else None
-            kind = value_class(datatype)
-            if kind == 'item':
-                return await (early if early is not None else link(mention, rank)), None
-            if kind == 'property':
-                return await link(
-                    dataclasses.replace(mention, entity_type=EntityType.PROPERTY), rank), None
-            if kind == 'lexeme':
-                return [], None
-            if isinstance(datatype, QuantityDatatype):
-                parsed = parse_quantity(triple.object)
-                if parsed is None:
-                    return [], None
-                amount, unit_text = parsed
-                if unit_text is None:
-                    return [LinkResult.from_literal(Quantity(amount))], None
-                unit = await link(dataclasses.replace(
-                    mention, term=unit_text, entity_type=EntityType.ITEM), rank)
-                return ([LinkResult.from_literal(Quantity(amount, unit[0].entity))]
-                        if unit else []), None
-            value = literal(datatype, triple.object, mention.language)
-            return ([LinkResult.from_literal(value)] if value is not None else []), None
-
-        async def resolve(triple: Triple, mentions: tuple[Mention, Mention, Mention],
-                          rank: int) -> '_Linked':
-            subject, predicate, obj = mentions
-            predicate_links = link(predicate, rank)
-            early = (None if looks_like_literal(triple.object) else link(obj, rank))
-            object_task = asyncio.ensure_future(
-                object_of(triple, obj, predicate_links, early, rank))
-            try:
-                subject_links, predicate_result = await asyncio.gather(
-                    link(subject, rank), predicate_links)
-                object_links, snak = await object_task
-            finally:
-                object_task.cancel()
-            return _Linked(triple, subject_links, predicate_result, object_links, snak)
+        linker = _Linker(self, slots, search_limit, limit)
+        resolve = linker.resolve
 
         done = object()
 
@@ -895,7 +1012,7 @@ class KBEL:
                         resolved.append(pending)
                         yield await pending
         finally:
-            pending_all = [*tasks, *resolved, *searches.values(), *links.values()]
+            pending_all = [*tasks, *resolved, *linker.futures()]
             for future in pending_all:
                 future.cancel()
             await asyncio.gather(*pending_all, return_exceptions=True)
@@ -1023,7 +1140,11 @@ class KBEL:
         language = mention.language or 'en'
 
         def text_of(data: dict[str, Any], key: str) -> str:
-            value = data.get(key, {}).get(language)
+            # The search may only return English labels (e.g. Wikidata searched in
+            # English for a Portuguese mention): fall back to English, then to any
+            # language, so that the candidate is not left without a label.
+            values = data.get(key) or {}
+            value = values.get(language) or values.get('en') or next(iter(values.values()), None)
             return value.content if value else ''
 
         return [Candidate(id=entity.iri.content, iri=entity.iri.content,

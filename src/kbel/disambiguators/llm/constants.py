@@ -91,3 +91,35 @@ Input:
         Description: date on which the subject was born
 
 Output: C1"""
+
+
+#: Rule 2 when the LLM may answer that no candidate matches (``allow_none=True``).
+EL_NO_GUESSING_RULE = """\
+2. No Guessing: Do not infer or assume missing information. If no candidate matches the meaning of the term in the sentence, answer NONE."""
+
+#: Example of an answer with no match, added with ``allow_none=True``.
+EL_NONE_EXAMPLE = """
+
+Input:
+    Sentence: "The lion hunts mostly at night."
+    Term: "night"
+
+    Candidates:
+        ID: C1
+        Term: Night
+        Description: 2019 film directed by Jim Cummings
+
+        ID: C2
+        Term: Night
+        Description: Swedish rock band
+
+Output: NONE"""
+
+
+def no_guessing_prompt(prompt: str = EL_DEFAULT_PROMPT) -> str:
+    """The prompt with rule 2 replaced by "No Guessing" and NONE as an answer."""
+    start = prompt.index('2. Always Answer')
+    end = prompt.index('3. Output Format')
+    prompt = prompt[:start] + EL_NO_GUESSING_RULE + '\n\n' + prompt[end:]
+    return prompt.replace('-  Do not include any extra explanations.',
+                          '- if there is no clear match answer NONE. Do not include any extra explanations.')

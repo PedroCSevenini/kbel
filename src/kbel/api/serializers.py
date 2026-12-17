@@ -155,6 +155,24 @@ def mention_links_to_dict(item: tuple[Mention, list[LinkResult]]) -> dict[str, A
     return {'mention': mention_to_dict(mention), 'links': [link_to_dict(r) for r in links]}
 
 
+def linked_triple_to_dict(linked: Any) -> dict[str, Any]:
+    """A triple linked by `KBEL._alink_triples` (subject, predicate and object links)."""
+    from kbel.core.values import NO_VALUE, SOME_VALUE
+    candidates = linked.candidates or ([], [], [])
+
+    def part(links: list[LinkResult], found: list[Candidate]) -> dict[str, Any]:
+        return {'links': [link_to_dict(r) for r in links],
+                'candidates': [candidate_to_dict(c) for c in found]}
+
+    return {
+        'triple': triple_to_dict(linked.triple),
+        'subject': part(linked.subject, candidates[0]),
+        'predicate': part(linked.predicate, candidates[1]),
+        'object': part(linked.object, candidates[2]),
+        'snak': {SOME_VALUE: 'some_value', NO_VALUE: 'no_value'}.get(linked.snak, 'value'),
+    }
+
+
 def statements_to_rdf(
         statements: Iterable[Statement], fmt: Literal['turtle', 'ntriples']) -> str:
     """The statements in Wikidata's RDF model, as Turtle or N-Triples."""

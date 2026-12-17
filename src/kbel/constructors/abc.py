@@ -53,6 +53,7 @@ class Constructor:
     registry: Final[dict[str, type['Constructor']]] = {}
     builtin: Final[dict[str, str]] = {
         'llm': 'kbel.constructors.llm',
+        'mcp-agent': 'kbel.constructors.mcp_agent',
     }
 
     kbel: 'KBEL | None' = None
